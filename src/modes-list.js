@@ -347,4 +347,5 @@ export const MODES = [
   { id: "babymobile", label: "babymobile" },
   { id: "clownfish", label: "clownfish" },
   { id: "timber", label: "timber" },
+  { id: "nightdrive", label: "nightdrive" },
 ];
