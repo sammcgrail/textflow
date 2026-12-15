@@ -301,7 +301,9 @@ function clampCam(sc) {
   if (r > lim) { r = lim / r; sc.cx = sc.c0x + dx * r; sc.cy = sc.c0y + dy * r; }
 }
 
-function interesting(T) { return T.spread >= 0.12 && T.inside <= 0.6; }
+// worth diving at: some range of escape times, not mostly lake, and some of it close to the set
+// (plain bands far outside have none; on the stock dives `near` never falls below 0.17)
+function interesting(T) { return T.spread >= 0.12 && T.inside <= 0.6 && T.near >= 0.06; }
 
 // is the point in the middle `f` of the view?
 function inView(sc, x, y, f) {
@@ -440,6 +442,7 @@ function stepScene(sc, dt) {
     sc.vx += ((sc.cx - sc.px) / dt - sc.vx) * vk; sc.vy += ((sc.cy - sc.py) / dt - sc.vy) * vk;
   }
   sc.px = sc.cx; sc.py = sc.cy; sc.ps = sc.s;
+  choose(sc);      // again, for where the camera is now: this is what the frame draws from
   plan(sc);
 }
 
@@ -784,7 +787,7 @@ function initMicrodive() {
       cols: G.w, rows: G.h, cells: G.w * G.h, font: state.FONT_SIZE, cw: G.cw, ch: G.ch, worker: !!worker,
       depth: +Math.log2(c.s0 / c.s).toFixed(2), s: c.s, s0: c.s0, cx: c.cx, cy: c.cy, dive: c.dive, bored: c.bored,
       auto: +(c.auto || 0).toFixed(2), back: !!c.back, steered: !!c.steered, touching: touching(), d: +(c.dF || 0).toFixed(2), pyr: c.tiles.length, drawn: c.cand.length,
-      maxIter: F ? F.maxIter : 0, inside: F ? +F.inside.toFixed(3) : 0, spread: F ? +F.spread.toFixed(2) : 0,
+      maxIter: F ? F.maxIter : 0, near: F ? +F.near.toFixed(3) : 0, inside: F ? +F.inside.toFixed(3) : 0, spread: F ? +F.spread.toFixed(2) : 0,
       samples: F ? F.bw * F.bh : 0, building: !!(c.B && !c.B.done), tileMs: +stat.tileMs.toFixed(1), latMs: +stat.lat.toFixed(0),
       frameMs: +stat.frame.toFixed(2), paintMs: +stat.paint.toFixed(2), worstMs: +stat.worst.toFixed(2),
       fps: stat.n > 1 ? +((stat.n - 1) * 1000 / (stat.last - stat.t0)).toFixed(1) : 0, frames: stat.n, slowFrames: stat.slow, worstGapMs: +stat.gap.toFixed(1),
