@@ -42,7 +42,7 @@ var SIMULATION_MODES = [
   'cyclical', 'sandpile', 'forest', 'lenia', 'fractalvid', 'fractseed', 'lanterns',
   'escher', 'alhambra', 'circlelimit', 'marble', 'facet',
     'flux', 'chasm', 'loom', 'penrose', 'foil', 'phyllo', 'ulam', 'yoheicoral', 'lighthouse', 'medusa', 'xmastree', 'carousel', 'knight', 'superknight', 'babymobile', 'clownfish', 'timber', 'nightdrive',
-    'silk', 'lavalamp3d', 'fractaldive'
+    'silk', 'lavalamp3d', 'fractaldive', 'microdive'
   ];
 
 var RETRO_MODES = [

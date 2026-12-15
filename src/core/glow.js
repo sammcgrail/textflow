@@ -297,6 +297,7 @@ export var glows = {
   silk: { color: 'rgba(255,170,220,0.30)', blur: 12 },
   lavalamp3d: { color: 'rgba(255,120,70,0.3)', blur: 12 },
   fractaldive: { color: 'rgba(170,190,255,0.3)', blur: 9 },
+  microdive: { color: 'rgba(170,190,255,0.3)', blur: 9 },
 };
 
 var glowCanvas = null;

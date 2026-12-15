@@ -224,3 +224,4 @@ import '../nightdrive.js';
 import '../silk.js';
 import '../lavalamp3d.js';
 import '../fractaldive.js';
+import '../microdive.js';

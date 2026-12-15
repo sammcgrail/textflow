@@ -26,7 +26,8 @@ export function resize() {
   // quadrupling the cell count instead of the intended modest step down.
   var baseFont = Math.max(10, Math.min(16, w / 70));
   var scale = state.FONT_SCALE || 1;
-  state.FONT_SIZE = scale === 1 ? baseFont : Math.max(6, baseFont * scale);
+  // 6px is the floor unless the mode asks for a lower one (state.FONT_MIN, same contract as FONT_SCALE).
+  state.FONT_SIZE = scale === 1 ? baseFont : Math.max(state.FONT_MIN || 6, baseFont * scale);
   var measureCtx = state.ctx || document.createElement('canvas').getContext('2d');
   measureCtx.font = state.FONT_SIZE + 'px "JetBrains Mono", monospace';
   measureCtx.textBaseline = 'top';
