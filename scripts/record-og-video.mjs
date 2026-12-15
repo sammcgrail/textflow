@@ -7,8 +7,7 @@
 //   node scripts/record-og-video.mjs <mode> [frames=450] [step=3] [outdir=/tmp/tfrec-<mode>]
 //   env: VW/VH viewport, WARM warm-up ticks, TAPS="frame:xfrac:yfrac,..." canvas clicks during recording,
 //        DRAG="f0:f1:px" a leftward drag spread over frames f0..f1, BASE another origin (default the live site),
-//        PREP="<js>" run in the page after load and again after warm-up (pin a mode's adaptive render scale,
-//        e.g. window.__silkPin=1; software GL otherwise drops it to its blurry floor)
+//        PREP="<js>" run in the page after load and again after warm-up (e.g. set a mode's test hook)
 //   then: ffmpeg -framerate 30 -i <outdir>/f%04d.png -c:v libx264 -preset slow -crf 22 \
 //           -pix_fmt yuv420p -movflags +faststart static/videos/<mode>.mp4
 //   and a poster: static/videos/<mode>.jpg; dims in static/videos/<mode>.json {"width","height"}.
