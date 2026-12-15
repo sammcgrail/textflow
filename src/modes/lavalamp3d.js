@@ -33,6 +33,8 @@ var TOP = 3.22;
 var WALL = 0.028;              // glass thickness
 var HX = 0.6, TW = 12, TH = 20, TC = 10; // tiles: u in -HX..HX, v in 0.9..2.9, up to TC blobs each
 var STEP = 1 / 60;
+var YAW_IDLE = 0.12, YAW_MAX = 16;   // rad/s: the idle turn, and the fastest a flick can spin it
+var TILT_W = 9;                     // the lean's spring, rad/s: upright again in about 0.7 s
 
 function clamp(x, a, b) { return x < a ? a : x > b ? b : x; }
 function smooth(a, b, x) { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); }
@@ -130,10 +132,10 @@ function newSim() {
   for (i = 0; i < NBUB; i++) resetBubble(i, true);
   return {
     t: 0, acc: 0, lastT: state.time,
-    yaw: 0.4, yawV: 0.12, tilt: 0, tiltV: 0, tiltGoal: 0,
+    yaw: 0.4, yawV: YAW_IDLE, tilt: 0, tiltV: 0, tiltGoal: 0,
     pal: 0, palTarget: 0, palHold: PAL_HOLD,
     spawn: 2, heat: 0.5,
-    drag: { on: false, u: 0, v: 0, vu: 0, vv: 0, px: 0, py: 0 },
+    drag: { on: false, u: 0, v: 0, vu: 0, vv: 0, px: 0, py: 0, pvx: 0, pvy: 0 },
   };
 }
 function resetBubble(i, anywhere) {
@@ -258,11 +260,15 @@ function simStep() {
     if (uy[i] > Y1 - 0.06 || ux[i] * ux[i] + uz[i] * uz[i] > Math.pow(glassR(uy[i]) - 0.02, 2)) resetBubble(i, false);
   }
 
-  // the lamp itself: it turns slowly, and leans after a drag like a pendulum settling
-  s.yawV += (0.12 - s.yawV) * 0.6 * dt;
+  // the lamp itself: it turns slowly; a flick spins it and the spin coasts down over a few seconds.
+  // It leans while it is dragged and comes back upright on a critically damped spring (no rocking:
+  // stiffness w*w, damping 2*w), then is put exactly at rest so the base cannot creep by a cell.
+  if (!d.on) s.yawV += (YAW_IDLE - s.yawV) * 0.3 * dt;
   s.yaw += s.yawV * dt;
-  s.tiltV += ((s.tiltGoal - s.tilt) * 26 - s.tiltV * 5.5) * dt;
+  if (s.yaw > 6.2831853 || s.yaw < 0) s.yaw -= Math.floor(s.yaw / 6.2831853) * 6.2831853;
+  s.tiltV += ((s.tiltGoal - s.tilt) * TILT_W * TILT_W - s.tiltV * 2 * TILT_W) * dt;
   s.tilt += s.tiltV * dt;
+  if (s.tiltGoal === 0 && s.tilt > -0.003 && s.tilt < 0.003 && s.tiltV > -0.03 && s.tiltV < 0.03) { s.tilt = 0; s.tiltV = 0; }
   s.t += dt;
 }
 
@@ -388,7 +394,7 @@ function initLavalamp3d() {
   window.__lavalamp3d = function (o) {
     if (o && o.warm && S) for (var q = 0; q < o.warm * 60; q++) simStep();
     if (o && o.zoom) { userZoom = o.zoom; zoomIdle = -1e6; }
-    return S && { ms: +perf.ms.toFixed(2), chars: perf.chars, blobs: countFree(), list: Array.from(bK).map(function (k, q) { return k === 1 ? [+by[q].toFixed(2), +br[q].toFixed(2), +bT[q].toFixed(2)] : 0; }).filter(Boolean), heat: +S.heat.toFixed(2), tilt: +S.tilt.toFixed(3),
+    return S && { ms: +perf.ms.toFixed(2), chars: perf.chars, blobs: countFree(), list: Array.from(bK).map(function (k, q) { return k === 1 ? [+by[q].toFixed(2), +br[q].toFixed(2), +bT[q].toFixed(2)] : 0; }).filter(Boolean), heat: +S.heat.toFixed(2), tilt: +S.tilt.toFixed(4), yawV: +S.yawV.toFixed(2),
       yaw: +S.yaw.toFixed(2), pal: +S.pal.toFixed(2), zoom: userZoom, cols: G && G.w, rows: G && G.h };
   };
 }
@@ -439,16 +445,25 @@ function renderLavalamp3d() {
     d.on = false; s.tiltGoal = 0;
   } else if (pointer.down && active && pinch0 <= 0 && state.time > pinchUntil) {
     toLamp(pointer.x, pointer.y - state.NAV_H, _p);
-    if (!d.on) { d.on = true; d.vu = 0; d.vv = 0; d.px = pointer.x; d.u = _p[0]; d.v = _p[1]; }
+    if (!d.on) { d.on = true; d.vu = 0; d.vv = 0; d.pvx = 0; d.pvy = 0; d.px = pointer.x; d.py = pointer.y; d.u = _p[0]; d.v = _p[1]; }
     if (dt > 0) {
       var kf = 1 - Math.exp(-14 * dt);
       d.vu += (clamp((_p[0] - d.u) / dt, -3, 3) - d.vu) * kf;
       d.vv += (clamp((_p[1] - d.v) / dt, -3, 3) - d.vv) * kf;
-      var pxv = (pointer.x - d.px) / dt / scale;
-      s.tiltGoal = clamp(-pxv * 0.13, -0.24, 0.24);
-      s.yawV += (clamp(pxv * 1.6, -3, 3) - s.yawV) * (1 - Math.exp(-5 * dt));
+      // the finger's own speed (lamp units a second), smoothed: touch moves do not land on every
+      // frame, and a raw per-frame speed flaps the lean
+      d.pvx += ((pointer.x - d.px) / dt / scale - d.pvx) * kf;
+      d.pvy += ((pointer.y - d.py) / dt / scale - d.pvy) * kf;
+      var ax = d.pvx < 0 ? -d.pvx : d.pvx, ay = d.pvy < 0 ? -d.pvy : d.pvy;
+      // only a sideways drag leans and spins the lamp; an up-and-down swipe just stirs the wax
+      var side = smooth(0.55, 0.8, ax / (ax + ay + 0.05)) * smooth(0.12, 0.4, ax);
+      s.tiltGoal = clamp(-d.pvx * 0.13, -0.24, 0.24) * side;
+      // the spin follows the finger (the glass is about half a unit across, so 3 rad per unit keeps
+      // the wax under it and then some); let go and it coasts, see simStep
+      if (side > 0) s.yawV += (clamp(d.pvx * 3.2, -YAW_MAX, YAW_MAX) - s.yawV) * side * (1 - Math.exp(-12 * dt));
+      else s.yawV += (YAW_IDLE - s.yawV) * (1 - Math.exp(-3 * dt)) * smooth(0.3, 0.05, ax + ay);   // a still finger holds the lamp
     }
-    d.u = _p[0]; d.v = _p[1]; d.px = pointer.x;
+    d.u = _p[0]; d.v = _p[1]; d.px = pointer.x; d.py = pointer.y;
   } else { d.on = false; s.tiltGoal = 0; }
 
   s.acc += dt;
