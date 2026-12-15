@@ -221,3 +221,4 @@ import '../babymobile.js';
 import '../clownfish.js';
 import '../timber.js';
 import '../nightdrive.js';
+import '../lavalamp3d.js';
