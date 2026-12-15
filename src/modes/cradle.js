@@ -215,7 +215,7 @@ function simStep(dt) {
 }
 
 // ---- shading ---------------------------------------------------------------------------
-var _r = 0, _g = 0, _b = 0;
+var _r = 0, _g = 0, _b = 0, _far = 0, FLAT = false;
 var SHX = new Float64Array(N), SHZ = new Float64Array(N);     // where each ball's shadow falls
 var SH_R2 = R2 / (LY * LY) * 1.25;
 
@@ -248,7 +248,9 @@ function floorColor(x, z, foot) {
       if (dd < 0.03) { s = 0.45 + dd * 18; if (s < sh) sh = s; }
     }
   }
-  var m = (0.12 + 0.68 * sh) / (1 + (x * x + z * z) * 0.03);
+  if (FLAT) { a = 0.5; sh = 1; }                                // (tests: no tiles, no shadows)
+  var far = (x * x + z * z) * 0.03, m = (0.12 + 0.68 * sh) / (1 + far);
+  _far = far / (1 + far);                                       // 0 under the cradle, 1 at the horizon
   _r = (F0 + F3 * a) * m; _g = (F1 + F4 * a) * m; _b = (F2 + F5 * a) * m;
 }
 
@@ -355,20 +357,22 @@ function passFloor() {
       var u = (i + 0.5) * cw - OX, dx = bx + RX * u, dy = by, dz = bz + RZ * u, inv = 1 / Math.sqrt(dx * dx + dy * dy + dz * dz);
       dx *= inv; dy *= inv; dz *= inv;
       DXa[id] = dx; DYa[id] = dy; DZa[id] = dz;
+      // the backdrop: sparse punctuation, denser where the studio glows. It is the same field on
+      // both sides of the horizon: the far floor is dark, so there the backdrop shows through
+      // the cells the floor leaves empty and no row is ever a hard edge
+      var hz = 1 / (1 + dy * dy * 22), den = 0.07 + 0.5 * hz * hz;
       if (dy < -0.004) {
         var t = -CY / dy;
         floorColor(CX + dx * t, CZ + dz * t, t * footK / -dy);
         put(id, 1, FLOOR_TOP, t);
-      } else {
-        // the backdrop: sparse punctuation, denser where the studio glows
-        var hz = 1 / (1 + dy * dy * 22), den = 0.07 + 0.5 * hz * hz;
-        g.z[id] = 1e9;
-        if (hs[id] < den) {
-          var k = 255 * (0.3 + 0.7 * hz) * (0.6 + 0.4 * hs2[id]), c = hs2[id];
-          g.code[id] = c < 0.3 ? G_DOT : c < 0.55 ? G_COMMA : c < 0.75 ? G_COLON : c < 0.9 ? G_TICK : G_PLUS;
-          g.r[id] = P[O_BG] * k; g.g[id] = P[O_BG + 1] * k; g.b[id] = P[O_BG + 2] * k;
-        } else g.code[id] = 0;
-      }
+        if (g.code[id]) continue;
+        den *= _far * _far;
+      } else g.z[id] = 1e9;
+      if (hs[id] < den) {
+        var k = 255 * (0.3 + 0.7 * hz) * (0.6 + 0.4 * hs2[id]), c = hs2[id];
+        g.code[id] = c < 0.3 ? G_DOT : c < 0.55 ? G_COMMA : c < 0.75 ? G_COLON : c < 0.9 ? G_TICK : G_PLUS;
+        g.r[id] = P[O_BG] * k; g.g[id] = P[O_BG + 1] * k; g.b[id] = P[O_BG + 2] * k;
+      } else g.code[id] = 0;
     }
   }
 }
@@ -651,6 +655,16 @@ function initCradle() {
       t = (performance.now() - t) / n; tot += t; out[fs[q].name] = +t.toFixed(2);
     }
     out.total = +tot.toFixed(2);
+    return out;
+  };
+  // rows(): the background alone (floor + backdrop), per row: [share of cells with a glyph, mean light, ray dy];
+  // flat = the floor without its tiles and shadows, so any step left is the backdrop's own
+  window.__cradle.rows = function (flat) {
+    setCamera(); frameConsts(); FLAT = !!flat; passFloor(); FLAT = false;
+    for (var out = [], j = 0, id = 0; j < G.h; j++) {
+      for (var i = 0, n = 0, l = 0; i < G.w; i++, id++) if (G.code[id]) { n++; l += Math.max(G.r[id], G.g[id], G.b[id]); }
+      out.push([n / G.w, l / G.w / 255, G.dy[id - (G.w >> 1)]]);
+    }
     return out;
   };
   window.__cradle.ball = function (k) { setCamera(); project(S.bx[k], S.by[k], 0); return [_sx, _sy + state.NAV_H]; };
