@@ -4,715 +4,640 @@ import { registerMode } from '../core/registry.js';
 import { state } from '../core/state.js';
 import { resize } from '../core/canvas.js';
 
-// lavalamp3d: a real 3D lava lamp behind the text.
-//   3D     : its own WebGL2 canvas, laid over the text canvas with mix-blend-mode: screen, so
-//            the text canvas's near-black background lets the lamp through and the glyphs sit
-//            on top of it. A fragment shader raymarches a smooth-min SDF of wax blobs plus a
-//            wax pool on the floor and a thin one on the ceiling: glossy two-light shading, a
-//            fresnel rim, a thickness-based subsurface glow, a heater bulb below, liquid that
-//            absorbs with depth and glows around the wax.
-//   physics: every blob carries a temperature. The heater zone at the bottom warms it, the
-//            cap zone at the top cools it, buoyancy follows (T - 0.5) along the lamp's "up",
-//            and pool surface tension holds it until it is properly hot (or cold). Blobs
-//            cohere, trade heat, merge (volumes add) and split (pinch in two). The liquid has
-//            a sloshing mode (a damped pendulum) that tilt and drags excite.
-//   text   : each frame the same shader is drawn once more at one pixel per text cell and read
-//            back (async, through a PBO): rgb = the lit colour, alpha = wax heat. Glyphs take
-//            their colour and density from that, outline the wax with / \ | _ ( ), run
-//            isotherm bands through it, and scatter bubbles in the liquid.
-//   input  : drag stirs (and sloshes the whole lamp a little); holding still heats the spot;
-//            tap the liquid to drop in a blob, tap the wax to move on to the next palette;
-//            tilting the phone leans gravity (asked for on the first tap where iOS needs it).
-//   speed  : the 3D canvas renders at a fraction of device pixels that follows frame time.
+// lavalamp3d: a 3D lava lamp drawn entirely from characters on the text grid.
+//   picture: every cell casts one ray into a lamp built from maths: a brushed-metal base and
+//            cap (surfaces of revolution), a glass bottle, and inside it wax blobs that are a
+//            smooth-min distance field of spheres (so they neck, merge and pinch apart). The
+//            ray is sphere-traced on the CPU; the surface normal, the heater bulb below, a key
+//            light, a fresnel rim and the depth of liquid in front give a brightness, and the
+//            brightness picks the glyph from a density ramp. Colour is per cell: wax runs from
+//            its cool to its hot colour by temperature, the liquid is tinted and glows around
+//            the wax, the glass has its own highlights, the wall and table catch the glow.
+//            There is no shader and no image: all of it is drawChar.
+//   physics: every blob carries a temperature. The heater at the bottom warms it, the top
+//            cools it, buoyancy follows (T - 0.5) along "up" (which leans when the lamp is
+//            tilted). Blobs cohere, trade heat, merge (volumes add), split, and are born from
+//            and sink back into the wax pool on the floor.
+//   input  : tap wax to heat it, tap the liquid to drop in a blob, tap outside the lamp for
+//            the next palette; drag tilts the lamp, turns it and stirs the wax under the
+//            finger; pinch / wheel zooms.
+//   speed  : only cells inside the glass march, and only against the blobs whose tile they
+//            fall in (a coarse grid in lamp space), so a frame is a few ms of script.
 
 var MODE = 'lavalamp3d';
-var MAXB = 24;
-var ZD = 0.36;
-var FONT_K = 0.8, WEIGHT = 0.06;
-var BUOY = 0.95, DRAG = 2.2;
+var RAMP = '$QB%8&0#@oauenjzt[]{}<>rcvx+=1il!;:,';
+var MAXB = 18;                 // 2 pinned pools + up to 16 free blobs
+var KS = 0.12, KQ = 0.25 / KS; // smooth-min width
+var Y0 = 0.95, Y1 = 2.85;      // glass floor and ceiling (lamp units; the lamp stands on y = 0)
+var TOP = 3.22;
+var WALL = 0.028;              // glass thickness
+var HX = 0.6, TW = 12, TH = 20, TC = 10; // tiles: u in -HX..HX, v in 0.9..2.9, up to TC blobs each
+var STEP = 1 / 60;
 
 function clamp(x, a, b) { return x < a ? a : x > b ? b : x; }
 function smooth(a, b, x) { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); }
+function hash(a, b) { var v = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return v - Math.floor(v); }
 
 //             wax hot            wax cool           liquid top         liquid bottom      glow
 var PALETTES = [
-  [[1.00, 0.46, 0.08], [0.86, 0.10, 0.14], [0.09, 0.02, 0.20], [0.30, 0.05, 0.20], [1.00, 0.45, 0.18]],
-  [[0.22, 0.95, 0.85], [0.08, 0.34, 0.92], [0.02, 0.03, 0.17], [0.04, 0.14, 0.32], [0.30, 0.80, 1.00]],
-  [[1.00, 0.36, 0.66], [0.56, 0.12, 0.78], [0.04, 0.02, 0.16], [0.20, 0.04, 0.30], [1.00, 0.40, 0.80]],
-  [[0.86, 1.00, 0.24], [0.12, 0.70, 0.36], [0.00, 0.07, 0.11], [0.03, 0.20, 0.19], [0.70, 1.00, 0.40]],
-  [[1.00, 0.80, 0.26], [0.95, 0.28, 0.08], [0.11, 0.03, 0.05], [0.30, 0.08, 0.04], [1.00, 0.62, 0.20]],
-  [[0.78, 0.66, 1.00], [0.28, 0.30, 0.92], [0.02, 0.06, 0.14], [0.06, 0.17, 0.28], [0.62, 0.72, 1.00]],
+  [[1.00, 0.62, 0.12], [0.92, 0.12, 0.14], [0.20, 0.07, 0.42], [0.50, 0.10, 0.30], [1.00, 0.45, 0.18]],
+  [[0.30, 1.00, 0.88], [0.10, 0.36, 0.98], [0.06, 0.10, 0.40], [0.08, 0.30, 0.55], [0.30, 0.80, 1.00]],
+  [[1.00, 0.50, 0.74], [0.62, 0.14, 0.86], [0.12, 0.07, 0.38], [0.36, 0.08, 0.50], [1.00, 0.40, 0.80]],
+  [[0.90, 1.00, 0.28], [0.12, 0.74, 0.38], [0.02, 0.18, 0.26], [0.06, 0.36, 0.32], [0.70, 1.00, 0.40]],
+  [[1.00, 0.86, 0.30], [0.98, 0.30, 0.08], [0.28, 0.08, 0.12], [0.50, 0.14, 0.07], [1.00, 0.62, 0.20]],
+  [[0.82, 0.72, 1.00], [0.30, 0.32, 0.96], [0.06, 0.14, 0.34], [0.12, 0.30, 0.50], [0.62, 0.72, 1.00]],
 ];
-var PAL_HOLD = 24, PAL_FADE = 8;
-
-// ---- shaders -----------------------------------------------------------------------
-var VS = '#version 300 es\n' +
-  'in vec2 aP; uniform vec4 uRect; out vec2 vUv;\n' +
-  'void main(){ vUv = uRect.xy + (aP * 0.5 + 0.5) * uRect.zw; gl_Position = vec4(aP, 0.0, 1.0); }';
-
-var FS = '#version 300 es\n' +
-  'precision highp float;\n' +
-  'in vec2 vUv; out vec4 o;\n' +
-  'uniform float uA, uTime, uCell, uSl, KS;\n' +
-  'uniform int uN, uSteps;\n' +
-  'uniform vec4 uB[' + MAXB + '];\n' +
-  'uniform float uT[' + MAXB + '];\n' +
-  'uniform vec3 uHotC, uCoolC, uLiqT, uLiqB, uGlow, uCam;\n' +
-  'uniform vec4 uTouch;\n' +
-  'float smin(float a, float b, float k){ float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }\n' +
-  'float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }\n' +
-  'float pool(vec3 p){\n' +
-  '  float tl = clamp(uSl, -0.6, 0.6) * p.x * 0.35;\n' +
-  '  float w = 0.05 * sin(p.x * 3.1 + uTime * 0.31) + 0.035 * sin(p.x * 6.7 - uTime * 0.23 + p.z * 5.0);\n' +
-  '  float bot = p.y + 0.93 - w - tl;\n' +
-  '  float w2 = 0.04 * sin(p.x * 2.3 - uTime * 0.2) + 0.03 * sin(p.x * 5.9 + uTime * 0.27 + p.z * 4.0);\n' +
-  '  float top = 0.99 + w2 - p.y;\n' +
-  '  return min(bot, top);\n' +
-  '}\n' +
-  'float map(vec3 p){\n' +
-  '  float d = pool(p);\n' +
-  '  for (int i = 0; i < ' + MAXB + '; i++) { if (i >= uN) break; vec4 b = uB[i]; d = smin(d, length(p - b.xyz) - b.w, KS); }\n' +
-  '  return d;\n' +
-  '}\n' +
-  'float heatAt(vec3 p){\n' +
-  '  float wb = exp(-11.0 * max(p.y + 0.9, 0.0));\n' +
-  '  float wt = exp(-11.0 * max(0.95 - p.y, 0.0));\n' +
-  '  float hs = wb, ws = wb + wt;\n' +
-  '  for (int i = 0; i < ' + MAXB + '; i++) { if (i >= uN) break; vec4 b = uB[i];\n' +
-  '    float w = exp(-13.0 * max(length(p - b.xyz) - b.w, 0.0)); hs += w * uT[i]; ws += w; }\n' +
-  '  return hs / max(ws, 1e-4);\n' +
-  '}\n' +
-  'vec3 liquid(float y){ float h = clamp(y * 0.5 + 0.5, 0.0, 1.0); return mix(uLiqB, uLiqT, pow(h, 0.8)); }\n' +
-  'void main(){\n' +
-  '  vec2 uv = vUv * 2.0 - 1.0;\n' +
-  '  vec3 tg = vec3(uv.x * uA, uv.y, 0.0);\n' +
-  '  vec3 ro = vec3(uCam.xy, -uCam.z);\n' +
-  '  vec3 rd = normalize(tg - ro);\n' +
-  '  float t0 = (-(' + (ZD + 0.34).toFixed(2) + ') - ro.z) / rd.z;\n' +
-  '  float t1 = ((' + (ZD + 0.34).toFixed(2) + ') - ro.z) / rd.z;\n' +
-  '  float t = t0, d = 1.0, glow = 0.0; bool hit = false;\n' +
-  '  for (int i = 0; i < 44; i++) {\n' +
-  '    if (i >= uSteps) break;\n' +
-  '    d = map(ro + rd * t);\n' +
-  '    if (d < 0.004) { hit = true; break; }\n' +
-  '    glow += exp(-d * 8.0) * min(d, 0.12);\n' +
-  '    t += d * 0.92 + 0.0015;\n' +
-  '    if (t > t1) break;\n' +
-  '  }\n' +
-  '  if (!hit && d < 0.02 && t <= t1) hit = true;\n' +
-  // the liquid: gradient, heater bulb below, cap glow above, glass walls, glow round the wax
-  '  vec3 col = liquid(uv.y);\n' +
-  '  float bulb = exp(-(uv.y + 1.0) * 2.4);\n' +
-  '  col += uGlow * (0.34 * bulb + 0.05 * exp(-(1.0 - uv.y) * 4.0));\n' +
-  '  float sh = 0.5 + 0.5 * sin(uv.x * uA * 5.0 + sin(uv.y * 3.0 + uTime * 0.25) * 1.3 + uTime * 0.11);\n' +
-  '  col += uGlow * 0.05 * sh * (0.4 + bulb);\n' +
-  '  col += uGlow * glow * 0.55;\n' +
-  '  vec2 td = (tg.xy - uTouch.xy); float tw = uTouch.z * exp(-dot(td, td) / 0.09);\n' +
-  '  col += (uGlow + 0.25) * tw * 0.3;\n' +
-  '  float heat = 0.0;\n' +
-  '  if (hit) {\n' +
-  '    vec3 p = ro + rd * t;\n' +
-  '    vec2 e = vec2(1.0, -1.0) * 0.006;\n' +
-  '    vec3 n = normalize(e.xyy * map(p + e.xyy) + e.yyx * map(p + e.yyx) + e.yxy * map(p + e.yxy) + e.xxx * map(p + e.xxx));\n' +
-  '    heat = clamp(heatAt(p) + tw * 0.35, 0.0, 1.0);\n' +
-  '    vec3 base = mix(uCoolC, uHotC, smoothstep(0.12, 0.88, heat));\n' +
-  '    float below = pow(clamp(-n.y * 0.5 + 0.5, 0.0, 1.0), 1.4) * mix(0.35, 1.15, exp(-(p.y + 1.0) * 0.85));\n' +
-  '    vec3 Lk = normalize(vec3(-0.45, 0.62, -0.64));\n' +
-  '    float dk = clamp(dot(n, Lk), 0.0, 1.0);\n' +
-  '    float thin = clamp(1.0 + map(p - n * 0.13) / 0.13, 0.0, 1.0);\n' +
-  '    float nv = clamp(dot(n, -rd), 0.0, 1.0);\n' +
-  '    float fres = pow(1.0 - nv, 3.0);\n' +
-  '    vec3 w = base * (0.20 + 0.80 * below + 0.34 * dk);\n' +
-  '    w += mix(base, uHotC, 0.6) * (0.30 * thin + 0.22 * heat * heat);\n' +
-  '    w += mix(liquid(p.y) * 3.0, uGlow, 0.5) * fres * 0.55;\n' +
-  '    vec3 hv = normalize(Lk - rd);\n' +
-  '    float sp = pow(clamp(dot(n, hv), 0.0, 1.0), 70.0) * 0.95 + pow(clamp(dot(n, hv), 0.0, 1.0), 12.0) * 0.10;\n' +
-  '    vec3 h2 = normalize(normalize(vec3(0.55, 0.35, -0.75)) - rd);\n' +
-  '    sp += pow(clamp(dot(n, h2), 0.0, 1.0), 40.0) * 0.30;\n' +
-  '    vec3 r = reflect(rd, n);\n' +
-  '    float win = smoothstep(0.30, 0.42, r.y) * smoothstep(0.80, 0.66, r.y) * smoothstep(-0.62, -0.50, r.x) * smoothstep(-0.12, -0.24, r.x);\n' +
-  '    w += vec3(1.0, 0.97, 0.92) * (sp + win * 0.16);\n' +
-  '    float fog = 1.0 - exp(-(t - t0) * 0.55);\n' +
-  '    col = mix(w, col * 0.9 + liquid(p.y) * 0.3, fog * 0.7);\n' +
-  '  }\n' +
-  // the glass: darker toward the walls, two soft streaks
-  '  float ax = abs(uv.x);\n' +
-  '  col *= 1.0 - 0.42 * smoothstep(0.55, 1.0, ax) - 0.12 * smoothstep(0.7, 1.0, abs(uv.y));\n' +
-  '  float st = exp(-pow((uv.x + 0.80) / 0.035, 2.0)) * 0.045 + exp(-pow((uv.x - 0.88) / 0.02, 2.0)) * 0.025;\n' +
-  '  col += vec3(0.9, 0.95, 1.0) * st * (0.5 + 0.5 * smoothstep(-1.0, 0.4, uv.y));\n' +
-  '  col = col / (1.0 + 0.22 * col);\n' +
-  '  col = pow(max(col, 0.0), vec3(0.92));\n' +
-  '  if (uCell > 0.5) { o = vec4(col, hit ? 0.3 + 0.7 * heat : 0.0); return; }\n' +
-  '  col += (hash(gl_FragCoord.xy + fract(uTime)) - 0.5) / 255.0;\n' +
-  '  o = vec4(col, 1.0);\n' +
-  '}';
-
-// ---- GL layer ----------------------------------------------------------------------
-var G = null;      // { cv, gl, prog, u, vao, vbo, fbo, tex, pbo, sync, cols, rows, data, ready, bw, bh }
-var S = null;      // sim
-var Q = { base: 0, t0: 0, scale: 0.5, sMin: 0.2, sMax: 1, ema: 16.7, frames: 0, last: 0, ceil: 9, ceilUntil: 0, lastDropEma: 0, futile: 0, fps: 60 };
-var ubuf = new Float32Array(MAXB * 4), tbuf = new Float32Array(MAXB);
-var listening = false, askedTilt = false, tiltLive = false;
-var tiltRaw = { x: 0, y: 0 };
-
-function compile(gl, type, src) {
-  var s = gl.createShader(type);
-  gl.shaderSource(s, src); gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { console.warn('[lavalamp3d] shader: ' + gl.getShaderInfoLog(s)); gl.deleteShader(s); return null; }
-  return s;
-}
-
-function onLost(e) { e.preventDefault(); if (G) G.lost = true; }
-function onRestored() { if (G) { var cv = G.cv; G = null; buildGL(cv); } }
-
-function buildGL(reuse) {
-  var cv = reuse || document.createElement('canvas');
-  if (!reuse) {
-    cv.setAttribute('data-mode-overlay', MODE);
-    cv.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;z-index:0;mix-blend-mode:screen;contain:strict;display:block;';
-    cv.addEventListener('webglcontextlost', onLost);
-    cv.addEventListener('webglcontextrestored', onRestored);
-    var parent = state.canvas.parentElement || document.body;
-    parent.insertBefore(cv, state.canvas.nextSibling);
-  }
-  var gl = cv.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance', preserveDrawingBuffer: false });
-  if (!gl) { G = { cv: cv, gl: null, dead: true }; return; }
-  var vs = compile(gl, gl.VERTEX_SHADER, VS), fs = compile(gl, gl.FRAGMENT_SHADER, FS);
-  var prog = gl.createProgram();
-  if (!vs || !fs) { G = { cv: cv, gl: gl, dead: true }; return; }
-  gl.attachShader(prog, vs); gl.attachShader(prog, fs);
-  gl.bindAttribLocation(prog, 0, 'aP');
-  gl.linkProgram(prog);
-  gl.deleteShader(vs); gl.deleteShader(fs);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { console.warn('[lavalamp3d] link: ' + gl.getProgramInfoLog(prog)); G = { cv: cv, gl: gl, dead: true }; return; }
-  var u = {};
-  ['KS', 'uRect', 'uA', 'uTime', 'uCell', 'uSl', 'uN', 'uSteps', 'uB', 'uT', 'uHotC', 'uCoolC', 'uLiqT', 'uLiqB', 'uGlow', 'uCam', 'uTouch'].forEach(function (k) { u[k] = gl.getUniformLocation(prog, k); });
-  var vao = gl.createVertexArray(); gl.bindVertexArray(vao);
-  var vbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-  gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
-  G = { cv: cv, gl: gl, prog: prog, u: u, vao: vao, vbo: vbo, fbo: null, tex: null, ring: [], seq: 0, got: 0, cols: 0, rows: 0, data: null, ready: false, bw: 0, bh: 0, cssW: 0, cssH: 0, lost: false, dead: false };
-}
-
-function freeRing() {
-  var gl = G.gl, ring = G.ring || [];
-  for (var i = 0; i < ring.length; i++) { if (ring[i].sync) gl.deleteSync(ring[i].sync); gl.deleteBuffer(ring[i].pbo); }
-  G.ring = [];
-  if (G.spbo) { gl.deleteBuffer(G.spbo); G.spbo = null; }
-}
-
-function cellTarget(cols, rows) {
-  var gl = G.gl;
-  freeRing();
-  if (G.tex) gl.deleteTexture(G.tex);
-  if (G.fbo) gl.deleteFramebuffer(G.fbo);
-  G.tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, G.tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  G.fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, G.fbo);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, G.tex, 0);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  G.ring = [];
-  for (var i = 0; i < 3; i++) {
-    var pb = gl.createBuffer(); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pb);
-    gl.bufferData(gl.PIXEL_PACK_BUFFER, cols * rows * 4, gl.STREAM_READ);
-    G.ring.push({ pbo: pb, sync: null, seq: 0, cool: 0 });
-  }
-  G.spbo = gl.createBuffer(); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, G.spbo);
-  gl.bufferData(gl.PIXEL_PACK_BUFFER, cols * rows * 4, gl.DYNAMIC_COPY);
-  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null); G.seq = 0; G.got = 0;
-  G.cols = cols; G.rows = rows; G.data = new Uint8Array(cols * rows * 4); G.ready = false;
-}
-
-function destroyGL() {
-  if (!G) return;
-  var cv = G.cv, gl = G.gl;
-  cv.removeEventListener('webglcontextlost', onLost);
-  cv.removeEventListener('webglcontextrestored', onRestored);
-  if (gl) {
-    try {
-      freeRing();
-      if (G.tex) gl.deleteTexture(G.tex);
-      if (G.fbo) gl.deleteFramebuffer(G.fbo);
-      if (G.vbo) gl.deleteBuffer(G.vbo);
-      if (G.vao) gl.deleteVertexArray(G.vao);
-      if (G.prog) gl.deleteProgram(G.prog);
-      var ext = gl.getExtension('WEBGL_lose_context');
-      if (ext) ext.loseContext();
-    } catch (err) { /* context already gone */ }
-  }
-  cv.width = 1; cv.height = 1;
-  if (cv.parentElement) cv.parentElement.removeChild(cv);
-  G = null;
-}
-
-// ---- the sim -----------------------------------------------------------------------
-function newBlob(A, rs, x, y, r, T) {
-  return {
-    x: x, y: y, z: (Math.random() - 0.5) * ZD, vx: 0, vy: 0, vz: 0,
-    r: r, rr: r, life: 1, dying: false, T: T,
-    k: 0.75 + Math.random() * 0.6, ph: Math.random() * 6.283, w1: 0.13 + Math.random() * 0.2, w2: 0.1 + Math.random() * 0.17,
-    age: 0,
-  };
-}
-
-function newSim(A) {
-  var rs = clamp(0.47 + 0.4 * A, 0.62, 1.15);
-  var n0 = Math.round(clamp(10 + A * 4.5, 11, 18));
-  var s = {
-    A: A, rs: rs, n0: n0, nMin: n0 - 3, nMax: Math.min(MAXB - 1, n0 + 5), blobs: [], t: 0,
-    flowX: 0, flowY: 0, sl: 0, tilt: { x: 0, y: 0 }, lastTiltX: 0,
-    stir: { on: false, x: 0, y: 0, vx: 0, vy: 0, heat: 0, glow: 0 },
-    pal: Math.floor(Math.random() * PALETTES.length), palTarget: 0, palRate: 1 / PAL_FADE, palHold: PAL_HOLD * 0.6,
-    bubbles: [], lastT: state.time, cam: { x: 0, y: 0 },
-  };
-  s.palTarget = s.pal;
-  for (var i = 0; i < n0; i++) {
-    var up = Math.random() < 0.5;
-    s.blobs.push(newBlob(A, rs, (Math.random() * 2 - 1) * A * 0.8, Math.random() * 1.8 - 0.9, (0.115 + Math.random() * 0.085) * rs, up ? 0.78 + Math.random() * 0.2 : 0.08 + Math.random() * 0.25));
-  }
-  return s;
-}
-
-function step(dt) {
-  var s = S, A = s.A, bl = s.blobs, n = bl.length, i, j, b, c;
-  s.t += dt;
-  // the lamp's up, and the liquid's sloshing mode (a damped pendulum driven by tilt and drags)
-  var th = s.tilt.x * 0.6;
-  var ux = Math.sin(th), uy = Math.cos(th);
-  s.flowX += (s.tilt.x - s.lastTiltX) * 0.9; s.lastTiltX = s.tilt.x;
-  s.flowX += (-5.5 * s.sl - 1.15 * s.flowX) * dt; s.sl += s.flowX * dt;
-  s.flowY -= 1.6 * s.flowY * dt;
-  s.flowX = clamp(s.flowX, -0.9, 0.9); s.sl = clamp(s.sl, -0.6, 0.6);
-  var st = s.stir, fs = 1 - Math.exp(-8 * dt), fd = 1 - Math.exp(-DRAG * dt);
-  if (st.on) {
-    s.flowX += st.vx * 0.55 * dt; s.flowY += st.vy * 0.3 * dt;
-  }
-  for (i = 0; i < n; i++) {
-    b = bl[i]; b.age += dt;
-    var hz = smooth(-0.42, -0.9, b.y), cz = smooth(0.42, 0.9, b.y);
-    var kk = 0.42 * b.k * clamp(0.17 / (b.rr + 0.04), 0.6, 1.5);
-    b.T += ((1.08 - b.T) * hz + (-0.08 - b.T) * cz) * kk * dt;
-    b.T += (b.T > 0.5 ? 1 : -1) * 0.03 * (1 - hz) * (1 - cz) * dt;   // nothing hangs neutral in mid-lamp for long
-    var buoy = (b.T - 0.5) * BUOY;
-    // surface tension of the two pools: it lets go only when the blob is properly hot / cold
-    buoy += (cz - hz) * 0.24 * BUOY;
-    var ax = ux * buoy, ay = uy * buoy, az = -b.z * 0.3;
-    ax += -b.x / A * (b.T - 0.5) * 0.09;                     // convection roll: up the middle, down the walls
-    ax += 0.045 * Math.sin(s.t * b.w1 + b.ph);
-    az += 0.035 * Math.cos(s.t * b.w2 + b.ph * 1.7) + s.tilt.y * 0.12 * (b.T - 0.5);
-    b.vx += ax * dt; b.vy += ay * dt; b.vz += az * dt;
-    b.vx += (s.flowX * (1 - 0.5 * Math.abs(b.y)) - b.vx) * fd; b.vy += (s.flowY - b.vy) * fd; b.vz -= b.vz * fd;
-    if (st.on) {
-      var dx = b.x - st.x, dy = b.y - st.y, w = Math.exp(-(dx * dx + dy * dy) / 0.11);
-      b.vx += (st.vx * 0.8 - b.vx) * w * fs; b.vy += (st.vy * 0.8 - b.vy) * w * fs;
-      b.T = Math.min(1.15, b.T + w * st.heat * 0.9 * dt);
-    }
-  }
-  // blob on blob: cohesion, a soft core, heat exchange, the odd merge
-  var merged = false;
-  for (i = 0; i < n; i++) {
-    b = bl[i];
-    for (j = i + 1; j < n; j++) {
-      c = bl[j];
-      var ex = b.x - c.x, ey = b.y - c.y, ez = b.z - c.z, R = b.rr + c.rr;
-      var d2 = ex * ex + ey * ey + ez * ez;
-      if (d2 > R * R * 1.69) continue;
-      var d = Math.sqrt(d2) + 1e-5, uo = d / R, F;
-      if (uo < 0.6) F = (0.6 - uo) * 2.6; else F = -0.13 * Math.sin(Math.PI * (uo - 0.6) / 0.7);
-      var mb = b.rr * b.rr * b.rr, mc = c.rr * c.rr * c.rr, mt = mb + mc + 1e-6;
-      var fx = ex / d * F * dt, fy = ey / d * F * dt, fz = ez / d * F * dt;
-      b.vx += fx * mc / mt; b.vy += fy * mc / mt; b.vz += fz * mc / mt;
-      c.vx -= fx * mb / mt; c.vy -= fy * mb / mt; c.vz -= fz * mb / mt;
-      if (uo < 1.1) { var q = (c.T - b.T) * 0.12 * dt; b.T += q * mc / mt; c.T -= q * mb / mt; }
-      if (!merged && uo < 0.68 && n > s.nMin && !b.dying && !c.dying && b.life >= 1 && c.life >= 1 && Math.random() < 0.16 * dt) {
-        var nr = Math.cbrt(b.r * b.r * b.r + c.r * c.r * c.r);
-        if (nr <= 0.27 * s.rs) {
-          var wb = mb / mt, wc = mc / mt;
-          b.x = b.x * wb + c.x * wc; b.y = b.y * wb + c.y * wc; b.z = b.z * wb + c.z * wc;
-          b.vx = b.vx * wb + c.vx * wc; b.vy = b.vy * wb + c.vy * wc; b.vz = b.vz * wb + c.vz * wc;
-          b.T = b.T * wb + c.T * wc; b.r = nr;
-          bl.splice(j, 1); n--; j--; merged = true;
-        }
-      }
-    }
-  }
-  // split: a big warm blob in open liquid pinches in two
-  if (n < s.nMax - 1) {
-    for (i = 0; i < n; i++) {
-      b = bl[i];
-      if (b.dying || b.life < 1 || b.r < 0.15 * s.rs || Math.abs(b.y) > 0.62) continue;
-      var rate = (n < s.n0 ? 0.11 : 0.03) * (b.r > 0.22 * s.rs ? 2.5 : 1);
-      if (Math.random() < rate * dt) {
-        var r2 = b.r * 0.794, a = (Math.random() - 0.5) * 1.2, ox = Math.sin(a) * r2 * 0.4, oy = Math.cos(a) * r2 * 0.4;
-        var nb = newBlob(A, s.rs, b.x - ox, b.y - oy, r2, b.T - 0.13);
-        nb.z = b.z; nb.vx = b.vx - 0.02 * Math.sin(a); nb.vy = b.vy - 0.03; nb.vz = b.vz; nb.rr = r2;
-        b.x += ox; b.y += oy; b.r = r2; b.rr = Math.min(b.rr, r2 * 1.05); b.T += 0.13; b.vy += 0.03;
-        bl.push(nb); n++;
-        break;
-      }
-    }
-  }
-  for (i = n - 1; i >= 0; i--) {
-    b = bl[i];
-    if (b.dying) { b.life -= dt * 0.7; if (b.life <= 0.03) { bl.splice(i, 1); continue; } }
-    else if (b.life < 1) b.life = Math.min(1, b.life + dt * 1.4);
-    var tr = b.r * (b.life * b.life * (3 - 2 * b.life));
-    b.rr += (tr - b.rr) * (1 - Math.exp(-3 * dt));
-    b.x += b.vx * dt; b.y += b.vy * dt; b.z += b.vz * dt;
-    var xl = A - b.rr * 0.75, yl = 0.97 - b.rr * 0.45, zl = ZD - b.rr * 0.4;
-    if (b.x > xl) b.vx -= (b.x - xl) * 9 * dt; else if (b.x < -xl) b.vx -= (b.x + xl) * 9 * dt;
-    if (b.y > yl) b.vy -= (b.y - yl) * 9 * dt; else if (b.y < -yl) b.vy -= (b.y + yl) * 9 * dt;
-    b.x = clamp(b.x, -A + b.rr * 0.2, A - b.rr * 0.2); b.y = clamp(b.y, -1.02, 1.02); b.z = clamp(b.z, -zl, zl);
-  }
-}
-
-function dropBlob(x, y) {
-  var s = S, bl = s.blobs;
-  var live = 0, oldest = null;
-  for (var i = 0; i < bl.length; i++) if (!bl[i].dying) { live++; if (!oldest || bl[i].age > oldest.age) oldest = bl[i]; }
-  if (bl.length >= MAXB - 1) return false;
-  if (live >= s.nMax && oldest) oldest.dying = true;
-  var b = newBlob(s.A, s.rs, clamp(x, -s.A * 0.92, s.A * 0.92), clamp(y, -0.85, 0.85), (0.13 + Math.random() * 0.05) * s.rs, y < 0 ? 0.95 : 0.05);
-  b.z = -0.1; b.life = 0.05; b.rr = 0.02; b.vy = y < 0 ? 0.08 : -0.08;
-  bl.push(b);
-  return true;
-}
-
-function nextPalette() { S.palTarget = Math.round(S.palTarget) + 1; S.palRate = 1 / 1.4; S.palHold = PAL_HOLD; }
-
+var PAL_HOLD = 22, PAL_FADE = 8;
 var PC = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
+
+// ---- tables ------------------------------------------------------------------------
+// glyph by brightness (the ramp runs dense -> light)
+var LUT = new Uint8Array(257);
+(function () {
+  for (var i = 0; i <= 256; i++) {
+    var q = (Math.pow(1 - i / 256, 1.3) * (RAMP.length - 1)) | 0;
+    LUT[i] = RAMP.charCodeAt(clamp(q, 0, RAMP.length - 1));
+  }
+})();
+var METAL = [46, 58, 59, 33, 124, 124, 73, 72, 35, 35, 77];   // . : ; ! | | I H # # M: brushed, mostly upright strokes
+var CH = [];
+for (var ci = 0; ci < 128; ci++) CH[ci] = String.fromCharCode(ci);
+
+// the lamp's silhouette: radius and slope by height, 0..TOP
+var NP = 512, PR = new Float32Array(NP + 1), PD = new Float32Array(NP + 1);
+(function () {
+  var pts = [[0, 0.47], [0.05, 0.46], [0.40, 0.215], [0.46, 0.215], [0.93, 0.50], [Y0, 0.515],
+    [1.12, 0.548], [1.30, 0.56], [1.50, 0.548], [Y1, 0.275], [Y1 + 0.001, 0.295], [TOP, 0.215]];
+  var i, j, v;
+  for (i = 0; i <= NP; i++) {
+    v = i / NP * TOP;
+    for (j = 0; j < pts.length - 2 && v > pts[j + 1][0]; j++) { /* find the span */ }
+    var a = pts[j], b = pts[j + 1];
+    PR[i] = a[1] + (b[1] - a[1]) * clamp((v - a[0]) / (b[0] - a[0]), 0, 1);
+  }
+  // round the glass's shoulder (the metal keeps its creases)
+  var g0 = Math.ceil(Y0 / TOP * NP) + 1, g1 = Math.floor(Y1 / TOP * NP) - 1, tmp = new Float32Array(NP + 1);
+  for (var pass = 0; pass < 40; pass++) {
+    for (i = g0 + 1; i < g1; i++) tmp[i] = (PR[i - 1] + PR[i] * 2 + PR[i + 1]) * 0.25;
+    for (i = g0 + 1; i < g1; i++) PR[i] = tmp[i];
+  }
+  for (i = 0; i <= NP; i++) PD[i] = (PR[Math.min(i + 1, NP)] - PR[Math.max(i - 1, 0)]) / (2 * TOP / NP);
+})();
+function glassR(y) { return PR[clamp((y / TOP * NP) | 0, 0, NP)] - WALL; }
+
+// ---- state -------------------------------------------------------------------------
+var G = null;   // grid buffers (rebuilt on resize)
+var S = null;   // simulation (survives resize)
+var listening = false, userZoom = 1, zoomIdle = 0, pinch0 = 0, pinchZ0 = 1, pinchUntil = 0;
+var perf = { ms: 0, chars: 0 };
+
+// blobs, world space (x, z across; y up the lamp) and view space (after the lamp's turn)
+var bx = new Float32Array(MAXB), by = new Float32Array(MAXB), bz = new Float32Array(MAXB);
+var bvx = new Float32Array(MAXB), bvy = new Float32Array(MAXB), bvz = new Float32Array(MAXB);
+var br = new Float32Array(MAXB), bg = new Float32Array(MAXB), bT = new Float32Array(MAXB);
+var bAge = new Float32Array(MAXB), bPh = new Float32Array(MAXB), bFlash = new Float32Array(MAXB);
+var bM = new Uint8Array(MAXB);   // 1 warming, 0 cooling
+var bK = new Uint8Array(MAXB);   // 0 free slot, 1 blob, 2 pinned pool, 3 sinking back into the pool
+var VX = new Float32Array(MAXB), VY = new Float32Array(MAXB), VZ = new Float32Array(MAXB), VR = new Float32Array(MAXB);
+var TL = new Uint8Array(TW * TH * TC), TN = new Uint8Array(TW * TH);
+var cO = 0, cN = 0;              // the tile the current ray reads
+
+var NBUB = 30;
+var ux = new Float32Array(NBUB), uy = new Float32Array(NBUB), uz = new Float32Array(NBUB), us = new Float32Array(NBUB);
+
+function addBlob(x, y, z, r, T, grow) {
+  for (var i = 2; i < MAXB; i++) {
+    if (bK[i]) continue;
+    bK[i] = 1; bx[i] = x; by[i] = y; bz[i] = z; bvx[i] = 0; bvy[i] = 0; bvz[i] = 0;
+    br[i] = r; bg[i] = grow; bT[i] = T; bM[i] = T > 0.5 ? 1 : 0; bAge[i] = 0; bPh[i] = Math.random() * 6.283; bFlash[i] = 0;
+    return i;
+  }
+  return -1;
+}
+function countFree() { var n = 0; for (var i = 2; i < MAXB; i++) if (bK[i] === 1) n++; return n; }
+
+function newSim() {
+  var i;
+  bK.fill(0);
+  // the wax pool on the floor and the cool cap under the lid: big spheres mostly outside the glass
+  bK[0] = 2; bx[0] = 0; by[0] = Y0 - 0.34; bz[0] = 0; br[0] = 0.56; bg[0] = 1; bT[0] = 0.95;
+  bK[1] = 2; bx[1] = 0; by[1] = Y1 + 0.13; bz[1] = 0; br[1] = 0.25; bg[1] = 1; bT[1] = 0.2;
+  for (i = 0; i < 9; i++) {
+    var y = Y0 + 0.2 + (Y1 - Y0 - 0.45) * (i + Math.random() * 0.6) / 9;
+    var R = glassR(y) * 0.55, a = Math.random() * 6.283;
+    addBlob(Math.cos(a) * R * Math.random(), y, Math.sin(a) * R * Math.random(), 0.085 + Math.random() * 0.075, Math.random() < 0.5 ? 0.1 + Math.random() * 0.25 : 0.7 + Math.random() * 0.3, 1);
+  }
+  for (i = 0; i < NBUB; i++) resetBubble(i, true);
+  return {
+    t: 0, acc: 0, lastT: state.time,
+    yaw: 0.4, yawV: 0.12, tilt: 0, tiltV: 0, tiltGoal: 0,
+    pal: 0, palTarget: 0, palHold: PAL_HOLD,
+    spawn: 2, heat: 0.5,
+    drag: { on: false, u: 0, v: 0, vu: 0, vv: 0, px: 0, py: 0 },
+  };
+}
+function resetBubble(i, anywhere) {
+  var y = anywhere ? Y0 + Math.random() * (Y1 - Y0) : Y0 + 0.15 + Math.random() * 0.2;
+  var R = glassR(y) * 0.9 * Math.sqrt(Math.random()), a = Math.random() * 6.283;
+  ux[i] = Math.cos(a) * R; uy[i] = y; uz[i] = Math.sin(a) * R; us[i] = 0.08 + Math.random() * 0.16;
+}
+
+// ---- physics -----------------------------------------------------------------------
+function simStep() {
+  var s = S, dt = STEP, i, j, t = s.t;
+  var cy = Math.cos(s.yaw), sy = Math.sin(s.yaw);
+  // "up" leans against the tilt: view space (-sin, cos, 0), turned back into the lamp's frame
+  var upv = -Math.sin(s.tilt), upy = Math.cos(s.tilt);
+  var upx = upv * cy, upz = -upv * sy;
+  var d = s.drag, heat = 0, nfree = 0;
+
+  for (i = 2; i < MAXB; i++) {
+    if (!bK[i]) continue;
+    var y = by[i], T = bT[i];
+    bAge[i] += dt;
+    if (bK[i] === 1) { bg[i] = Math.min(1, bg[i] + dt / 1.4); nfree++; heat += T; }
+    else { bg[i] -= dt / 1.6; if (bg[i] <= 0.05) { bK[i] = 0; continue; } }
+    bFlash[i] *= Math.exp(-2.5 * dt);
+    var r = br[i] * bg[i];
+
+    // heat: the bulb below, the cold lid above, the room in between
+    var hb = smooth(Y0 + 0.55, Y0 + 0.05, y), ht = smooth(Y1 - 0.62, Y1 - 0.12, y);
+    // each blob is either warming (bound for the top) or cooling (bound for the floor), and only
+    // changes its mind at the far end: without that it finds the height where it is neutral and
+    // hangs there for good
+    if (y > Y1 - 0.34 - r) bM[i] = 0; else if (y < Y0 + 0.2 + r * 0.5) bM[i] = 1;
+    var rate = 0.65 + 0.7 * (bPh[i] / 6.283);   // no two blobs keep the same time
+    if (bM[i]) T += (1.08 - T) * (0.04 + hb * 0.42) * rate * dt;
+    else T += (-0.08 - T) * (0.04 + ht * 0.36) * rate * dt;
+    bT[i] = T;
+
+    var b = 0.62 * (T - 0.5) * 2;
+    var ax = upx * b + 0.045 * Math.sin(t * 0.53 + bPh[i]);
+    var ay = upy * b;
+    var az = upz * b + 0.045 * Math.cos(t * 0.47 + bPh[i] * 1.7);
+
+    // the pool holds on to wax until it is properly hot; the cap does the same until it is cold
+    var holdB = smooth(Y0 + 0.3, Y0 + 0.08, y) * (1 - smooth(0.74, 0.9, T));
+    var holdT = smooth(Y1 - 0.36, Y1 - 0.12, y) * smooth(0.12, 0.28, T);
+    if (ay > 0 && holdB > 0) { ay *= 1 - holdB; ay -= bvy[i] * 5 * holdB; }
+    if (ay < 0 && holdT > 0) { ay *= 1 - holdT; ay -= bvy[i] * 5 * holdT; }
+
+    // glass: wall, floor, lid
+    var rho = Math.sqrt(bx[i] * bx[i] + bz[i] * bz[i]), lim = glassR(y) - r * 0.92;
+    if (lim < 0.01) lim = 0.01;
+    if (rho > lim) { var push = (rho - lim) * 30 / (rho + 1e-5); ax -= bx[i] * push; az -= bz[i] * push; }
+    var fl = Y0 + r * 0.25, tp = Y1 - r * 0.55;
+    if (y < fl) ay += (fl - y) * 30;
+    if (y > tp) ay -= (y - tp) * 30;
+
+    // neighbours: soft contact, a little cohesion, shared heat
+    for (j = 2; j < MAXB; j++) {
+      if (j === i || bK[j] !== 1) continue;
+      var dx = bx[j] - bx[i], dy = by[j] - by[i], dz = bz[j] - bz[i];
+      var dd = Math.sqrt(dx * dx + dy * dy + dz * dz) + 1e-5, rest = (r + br[j] * bg[j]) * 0.86;
+      if (dd < rest + 0.1) {
+        var f = dd < rest ? -(rest - dd) * 9 : (dd - rest) * 0.25 * (1 - (dd - rest) / 0.1);
+        f *= br[j] * br[j] / (br[i] * br[i] + br[j] * br[j]) * 2;
+        ax += dx / dd * f; ay += dy / dd * f; az += dz / dd * f;
+      }
+    }
+
+    // a finger stirs what is under it (view space x/y -> lamp x/z)
+    if (d.on) {
+      var vx0 = bx[i] * cy - bz[i] * sy, qx = vx0 - d.u, qy = y - d.v, q2 = qx * qx + qy * qy;
+      if (q2 < 0.16) {
+        var w = (1 - q2 / 0.16) * Math.min(1, 7 * dt);
+        var cvx = bvx[i] * cy - bvz[i] * sy, dvx = (d.vu - cvx) * w;
+        bvx[i] += dvx * cy; bvz[i] -= dvx * sy; bvy[i] += (d.vv - bvy[i]) * w;
+      }
+    }
+
+    var dr = Math.exp(-2.3 * dt);
+    bvx[i] = (bvx[i] + ax * dt) * dr; bvy[i] = (bvy[i] + ay * dt) * dr; bvz[i] = (bvz[i] + az * dt) * dr;
+    bx[i] += bvx[i] * dt; by[i] += bvy[i] * dt; bz[i] += bvz[i] * dt;
+  }
+  s.heat += ((nfree ? heat / nfree : 0.5) - s.heat) * 0.02;
+
+  // merge (volumes add), split, sink into the pool, bud from the pool
+  for (i = 2; i < MAXB; i++) {
+    if (bK[i] !== 1 || bAge[i] < 3) continue;
+    for (j = i + 1; j < MAXB; j++) {
+      if (bK[j] !== 1 || bAge[j] < 3) continue;
+      var mx = bx[j] - bx[i], my = by[j] - by[i], mz = bz[j] - bz[i], rs = br[i] + br[j];
+      if (mx * mx + my * my + mz * mz < rs * rs * 0.36 && nfree > 5 && Math.random() < 0.25 * dt) {
+        var vi = br[i] * br[i] * br[i], vj = br[j] * br[j] * br[j], vt = vi + vj, wi = vi / vt, wj = vj / vt;
+        bx[i] = bx[i] * wi + bx[j] * wj; by[i] = by[i] * wi + by[j] * wj; bz[i] = bz[i] * wi + bz[j] * wj;
+        bvx[i] = bvx[i] * wi + bvx[j] * wj; bvy[i] = bvy[i] * wi + bvy[j] * wj; bvz[i] = bvz[i] * wi + bvz[j] * wj;
+        bT[i] = bT[i] * wi + bT[j] * wj; if (wj > wi) bM[i] = bM[j]; br[i] = Math.min(0.27, Math.cbrt(vt)); bK[j] = 0; nfree--;
+      }
+    }
+    if (br[i] > 0.17 && nfree < MAXB - 3 && (br[i] > 0.215 || Math.random() < 0.2 * dt)) {
+      var k = 0.35 + Math.random() * 0.3, v3 = br[i] * br[i] * br[i], a = Math.random() * 6.283, e = br[i] * 0.45;
+      var ox = Math.cos(a) * e * 0.6, oy = (Math.random() < 0.5 ? -1 : 1) * e, oz = Math.sin(a) * e * 0.6;
+      var n = addBlob(bx[i] + ox, by[i] + oy, bz[i] + oz, Math.cbrt(v3 * k), bT[i] + 0.06, 1);
+      if (n >= 0) {
+        br[i] = Math.cbrt(v3 * (1 - k)); bx[i] -= ox; by[i] -= oy; bz[i] -= oz; bAge[i] = 0;
+        bvx[n] = bvx[i] + ox; bvy[n] = bvy[i] + oy * 1.5; bvz[n] = bvz[i] + oz; bM[n] = bM[i]; bT[i] -= 0.06; nfree++;
+      }
+    }
+    if (nfree > 10 && by[i] < Y0 + 0.14 && bT[i] < 0.55 && Math.random() < 0.4 * dt) { bK[i] = 3; nfree--; }
+  }
+  s.spawn -= dt;
+  if (s.spawn <= 0 && nfree < 9) {
+    var sa = Math.random() * 6.283, sr = Math.random() * 0.2;
+    addBlob(Math.cos(sa) * sr, Y0 + 0.02, Math.sin(sa) * sr, 0.09 + Math.random() * 0.07, 0.93, 0.25);
+    s.spawn = 2.5 + Math.random() * 4;
+  }
+  // the pool breathes
+  br[0] = 0.56 + 0.012 * Math.sin(t * 0.8); bx[0] = 0.03 * Math.sin(t * 0.31); bz[0] = 0.03 * Math.cos(t * 0.27);
+
+  // bubbles
+  for (i = 0; i < NBUB; i++) {
+    uy[i] += us[i] * dt;
+    ux[i] += 0.02 * Math.sin(t * 2.1 + i * 1.9) * dt; uz[i] += 0.02 * Math.cos(t * 1.7 + i * 2.3) * dt;
+    if (uy[i] > Y1 - 0.06 || ux[i] * ux[i] + uz[i] * uz[i] > Math.pow(glassR(uy[i]) - 0.02, 2)) resetBubble(i, false);
+  }
+
+  // the lamp itself: it turns slowly, and leans after a drag like a pendulum settling
+  s.yawV += (0.12 - s.yawV) * 0.6 * dt;
+  s.yaw += s.yawV * dt;
+  s.tiltV += ((s.tiltGoal - s.tilt) * 26 - s.tiltV * 5.5) * dt;
+  s.tilt += s.tiltV * dt;
+  s.t += dt;
+}
+
 function palette(dt) {
   var s = S;
-  s.palHold -= dt;
-  if (s.palHold <= 0 && s.pal >= s.palTarget) { s.palTarget = Math.round(s.palTarget) + 1; s.palRate = 1 / PAL_FADE; s.palHold = PAL_HOLD + PAL_FADE; }
-  if (s.pal < s.palTarget) s.pal = Math.min(s.palTarget, s.pal + s.palRate * dt);
-  var i0 = Math.floor(s.pal), f = s.pal - i0, n = PALETTES.length;
+  if (s.pal < s.palTarget) s.pal = Math.min(s.palTarget, s.pal + dt / (s.palFast ? 1.2 : PAL_FADE));
+  else { s.palFast = false; s.palHold -= dt; if (s.palHold <= 0) { s.palTarget++; s.palHold = PAL_HOLD; } }
+  var n = PALETTES.length, i0 = Math.floor(s.pal) % n, i1 = (i0 + 1) % n, f = s.pal - Math.floor(s.pal);
   f = f * f * (3 - 2 * f);
-  var a = PALETTES[i0 % n], b = PALETTES[(i0 + 1) % n];
-  for (var k = 0; k < 5; k++) for (var c = 0; c < 3; c++) PC[k][c] = a[k][c] + (b[k][c] - a[k][c]) * f;
+  for (var k = 0; k < 5; k++) for (var c = 0; c < 3; c++) PC[k][c] = PALETTES[i0][k][c] + (PALETTES[i1][k][c] - PALETTES[i0][k][c]) * f;
+}
+function nextPalette() { S.palTarget = Math.floor(S.pal + 1e-6) + 1; S.palFast = true; S.palHold = PAL_HOLD; }
+
+// ---- the wax field -----------------------------------------------------------------
+function field(x, y, z) {
+  var d = 9, i, k, dx, dy, dz, di, h;
+  for (i = 0; i < cN; i++) {
+    k = TL[cO + i]; dx = x - VX[k]; dy = y - VY[k]; dz = z - VZ[k];
+    di = Math.sqrt(dx * dx + dy * dy + dz * dz) - VR[k];
+    h = KS - (d > di ? d - di : di - d);
+    if (h > 0) d = (d < di ? d : di) - h * h * KQ;
+    else if (di < d) d = di;
+  }
+  return d;
+}
+
+function buildTiles() {
+  var i, tx, ty, yaw = S.yaw, c = Math.cos(yaw), s = Math.sin(yaw);
+  TN.fill(0);
+  for (i = 0; i < MAXB; i++) {
+    if (!bK[i]) { VR[i] = 0; continue; }
+    VX[i] = bx[i] * c - bz[i] * s; VY[i] = by[i]; VZ[i] = bx[i] * s + bz[i] * c;
+    VR[i] = br[i] * bg[i] * (1 + 0.1 * bFlash[i]);
+    var reach = VR[i] + KS + 0.12;
+    var x0 = Math.max(0, Math.floor((VX[i] - reach + HX) * 10)), x1 = Math.min(TW - 1, Math.floor((VX[i] + reach + HX) * 10));
+    var y0 = Math.max(0, Math.floor((VY[i] - reach - 0.9) * 10)), y1 = Math.min(TH - 1, Math.floor((VY[i] + reach - 0.9) * 10));
+    for (ty = y0; ty <= y1; ty++) for (tx = x0; tx <= x1; tx++) {
+      var t = ty * TW + tx;
+      if (TN[t] < TC) TL[t * TC + TN[t]++] = i;
+    }
+  }
 }
 
 // ---- input -------------------------------------------------------------------------
-function onOrient(e) {
-  if (e.gamma == null || e.beta == null) return;
-  var g = e.gamma, b = e.beta, ang = (screen.orientation && screen.orientation.angle) || 0;
-  var lx = g, ly = b;
-  if (ang === 90) { lx = b; ly = -g; } else if (ang === 270 || ang === -90) { lx = -b; ly = g; }
-  tiltRaw.x = clamp(lx / 38, -1, 1); tiltRaw.y = clamp((ly - 45) / 45, -1, 1);
-  tiltLive = true;
+var V = { scale: 1, x0: 0, y0: 0, vc: 1.5, ct: 1, st: 0, ok: false };
+function toLamp(px, py, out) {
+  var U = (px - V.x0) / V.scale, Vy = (V.y0 - py) / V.scale + V.vc;
+  out[0] = U * V.ct - Vy * V.st; out[1] = U * V.st + Vy * V.ct;
 }
-function onFirstGesture() {
-  if (askedTilt) return;
-  askedTilt = true;
-  var D = window.DeviceOrientationEvent;
-  if (D && typeof D.requestPermission === 'function') {
-    D.requestPermission().then(function (r) { if (r === 'granted' && listening) window.addEventListener('deviceorientation', onOrient); }).catch(function () {});
+var _p = [0, 0];
+function tap(px, py) {
+  if (!V.ok) return;
+  toLamp(px, py, _p);
+  var u = _p[0], v = _p[1], i, best = -1, bd = 1e9;
+  if (v < Y0 || v > Y1 || Math.abs(u) > glassR(v)) { nextPalette(); return; }
+  var c = Math.cos(S.yaw), s = Math.sin(S.yaw);
+  for (i = 2; i < MAXB; i++) {
+    if (bK[i] !== 1) continue;
+    var dx = bx[i] * c - bz[i] * s - u, dy = by[i] - v, d2 = dx * dx + dy * dy, r = br[i] + 0.05;
+    if (d2 < r * r && d2 < bd) { bd = d2; best = i; }
   }
+  if (best < 0 && countFree() < MAXB - 3) {
+    // a fresh hot blob where the finger landed, in the middle of the glass's depth
+    best = addBlob(u * c, v, -u * s, 0.105 + Math.random() * 0.05, 0.95, 0.2);
+    if (best >= 0) bFlash[best] = 1;
+    return;
+  }
+  if (best < 0) for (i = 2; i < MAXB; i++) {
+    if (bK[i] !== 1) continue;
+    var ex = bx[i] * c - bz[i] * s - u, ey = by[i] - v, e2 = ex * ex + ey * ey;
+    if (e2 < bd) { bd = e2; best = i; }
+  }
+  if (best >= 0) { bT[best] = Math.min(1.25, bT[best] + 0.55); bM[best] = 1; bvy[best] += 0.22; bFlash[best] = 1; }
+}
+function onWheel(e) {
+  if (state.currentMode !== MODE) return;
+  e.preventDefault();
+  userZoom = clamp(userZoom * Math.exp(-e.deltaY * 0.0012), 0.6, 2.8);
+  zoomIdle = 0;
+}
+function onTouchStart(e) {
+  if (state.currentMode !== MODE || e.touches.length < 2) return;
+  pinch0 = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+  pinchZ0 = userZoom; pinchUntil = state.time + 0.5;
+}
+function onTouchMove(e) {
+  if (state.currentMode !== MODE || e.touches.length < 2 || pinch0 <= 0) return;
+  var d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+  userZoom = clamp(pinchZ0 * d / pinch0, 0.6, 2.8);
+  zoomIdle = 0; pinchUntil = state.time + 0.5;
+}
+function onTouchEnd(e) {
+  if (e.touches.length < 2) { if (pinch0 > 0) pinchUntil = state.time + 0.5; pinch0 = 0; }
 }
 function listen(on) {
-  if (on === listening) return;
+  var cv = state.canvas;
+  if (!cv || on === listening) return;
+  var f = on ? 'addEventListener' : 'removeEventListener';
+  cv[f]('wheel', onWheel, on ? { passive: false } : undefined);
+  cv[f]('touchstart', onTouchStart, on ? { passive: true } : undefined);
+  cv[f]('touchmove', onTouchMove, on ? { passive: true } : undefined);
+  cv[f]('touchend', onTouchEnd);
   listening = on;
-  var cv = state.canvas, f = on ? 'addEventListener' : 'removeEventListener';
-  if (cv) { cv[f]('touchend', onFirstGesture); cv[f]('mouseup', onFirstGesture); }
-  var D = window.DeviceOrientationEvent;
-  if (on) { if (D && typeof D.requestPermission !== 'function') window.addEventListener('deviceorientation', onOrient); }
-  else { window.removeEventListener('deviceorientation', onOrient); tiltLive = false; tiltRaw.x = 0; tiltRaw.y = 0; }
 }
 
-// ---- lifecycle ---------------------------------------------------------------------
-function tankAspect() {
-  var w = state.COLS * state.CHAR_W, h = state.ROWS * state.CHAR_H;
-  return clamp(w / Math.max(1, h), 0.3, 2.6);
-}
-
+// ---- mode lifecycle ----------------------------------------------------------------
+var WEIGHT = 0.1;
+function fontK() { return state.isMobile ? 0.62 : 0.5; }
 function initLavalamp3d() {
   state.GLYPH_WEIGHT = WEIGHT;
-  if (state.FONT_SCALE !== FONT_K) { state.FONT_SCALE = FONT_K; resize(); }
-  if (!G) buildGL(null);
-  var A = tankAspect();
-  if (!S || Math.abs(S.A - A) > 0.02) {
-    S = newSim(A);
-    for (var i = 0; i < 420; i++) step(1 / 30);
-  }
-  S.lastT = state.time; S.gridW = state.COLS; S.gridH = state.ROWS; S.cw = state.CHAR_W;
-  S.bubbles = [];
-  var nb = Math.round(clamp(state.COLS * state.ROWS / 150, 24, 90));
-  for (var k = 0; k < nb; k++) S.bubbles.push({ x: Math.random() * state.COLS, y: Math.random() * state.ROWS, v: 1.5 + Math.random() * 4, ph: Math.random() * 6.283, s: Math.random() });
-  Q.frames = 0; Q.last = 0; Q.t0 = 0; Q.ema = 16.7; Q.futile = 0; Q.ceil = 9; Q.ceilUntil = 0; Q.scale = 0;
+  var fk = fontK();
+  if (state.FONT_SCALE !== fk) { state.FONT_SCALE = fk; resize(); }
+  var W = state.COLS, H = state.ROWS, n = W * H;
+  G = { w: W, h: H, cw: state.CHAR_W, ch: state.CHAR_H,
+    c: new Uint8Array(n), r: new Float32Array(n), g: new Float32Array(n), b: new Float32Array(n), z: new Float32Array(n),
+    hs: new Float32Array(n) };
+  for (var i = 0; i < n; i++) G.hs[i] = hash(i % W, (i / W) | 0);
+  if (!S) { S = newSim(); for (var k = 0; k < 900; k++) simStep(); }
+  S.lastT = state.time;
+  V.ok = false;
   listen(true);
-  window.__lavalamp3d = function () {
-    return S && { blobs: S.blobs.length, pal: +S.pal.toFixed(2), scale: +Q.scale.toFixed(3), ms: +Q.ema.toFixed(1), bw: G && G.bw, bh: G && G.bh, gl: !!(G && G.gl && !G.dead), ready: !!(G && G.ready), sl: +S.sl.toFixed(3), tilt: tiltLive, cols: state.COLS, rows: state.ROWS };
+  // test hook: frame cost and what the wax is doing; {warm: seconds} runs the lamp ahead
+  window.__lavalamp3d = function (o) {
+    if (o && o.warm && S) for (var q = 0; q < o.warm * 60; q++) simStep();
+    if (o && o.zoom) { userZoom = o.zoom; zoomIdle = -1e6; }
+    return S && { ms: +perf.ms.toFixed(2), chars: perf.chars, blobs: countFree(), list: Array.from(bK).map(function (k, q) { return k === 1 ? [+by[q].toFixed(2), +br[q].toFixed(2), +bT[q].toFixed(2)] : 0; }).filter(Boolean), heat: +S.heat.toFixed(2), tilt: +S.tilt.toFixed(3),
+      yaw: +S.yaw.toFixed(2), pal: +S.pal.toFixed(2), zoom: userZoom, cols: G && G.w, rows: G && G.h };
   };
 }
-
 function cleanupLavalamp3d() {
-  listen(false);
-  destroyGL();
-  S = null;
   state.GLYPH_WEIGHT = 0;
   if (state.FONT_SCALE !== 1) { state.FONT_SCALE = 1; resize(); }
+  listen(false);
+  G = null; S = null; userZoom = 1; V.ok = false;
   try { delete window.__lavalamp3d; } catch (e) { window.__lavalamp3d = undefined; }
 }
 
-// frame-time governor for the 3D canvas's resolution
-function govern() {
-  var now = performance.now();
-  if (Q.last) {
-    var ms = now - Q.last;
-    if (ms < 1500) { Q.ema += (ms - Q.ema) * (ms > 60 ? 0.3 : 0.08); Q.frames++; }
-  }
-  Q.last = now;
-  var sec = now / 1000;
-  if (!Q.t0) Q.t0 = sec;
-  if (Q.frames < 40 && !(Q.frames >= 6 && sec - Q.t0 > 1.2)) return;
-  Q.frames = 0; Q.t0 = sec;
-  if (Q.ema > 20.5 && Q.scale > Q.sMin) {
-    if (Q.lastDropEma && Q.ema > Q.lastDropEma * 0.94) Q.futile++; else Q.futile = 0;
-    if (Q.futile === 0) Q.base = Q.scale;
-    if (Q.futile >= 2) {                      // not the 3D layer's fault (a capped or CPU-bound frame): put it back
-      if (Q.base > Q.scale) { Q.scale = Q.base; Q.ceilUntil = 1e12; Q.ceil = Q.base; }
-      return;
-    }
-    Q.lastDropEma = Q.ema;
-    Q.ceil = Q.scale; Q.ceilUntil = sec + 90;
-    Q.scale = Math.max(Q.sMin, Q.scale * clamp(Math.sqrt(17 / Q.ema) * 0.96, 0.5, 0.86));
-  } else if (Q.ema < 17.6 && Q.scale < Q.sMax) {
-    var up = Math.min(Q.sMax, Q.scale * 1.1);
-    if (sec > Q.ceilUntil || up < Q.ceil * 0.97) { Q.scale = up; Q.lastDropEma = 0; Q.futile = 0; }
-  }
-}
-
-function layout() {
-  var cv = G.cv, r = state.canvas.getBoundingClientRect();
-  var dpr = window.devicePixelRatio || 1;
-  if (G.cssW !== r.width || G.cssH !== r.height || G.cssL !== r.left || G.cssT !== r.top) {
-    G.cssW = r.width; G.cssH = r.height; G.cssL = r.left; G.cssT = r.top;
-    cv.style.left = r.left + 'px'; cv.style.top = r.top + 'px'; cv.style.width = r.width + 'px'; cv.style.height = r.height + 'px';
-    Q.scale = 0;
-  }
-  var dev = r.width * dpr * r.height * dpr;
-  if (!Q.scale) {
-    Q.sMax = Math.min(1, Math.sqrt(2.6e6 / dev));
-    Q.sMin = Math.min(Q.sMax, 0.7 / dpr, Math.sqrt(1.6e5 / dev));
-    Q.scale = clamp(Math.sqrt((state.isMobile ? 7.5e5 : 1.0e6) / dev), Q.sMin, Q.sMax);
-  }
-  var bw = Math.max(16, Math.round(r.width * dpr * Q.scale)), bh = Math.max(16, Math.round(r.height * dpr * Q.scale));
-  if (bw !== G.bw || bh !== G.bh) { cv.width = bw; cv.height = bh; G.bw = bw; G.bh = bh; }
-  if (cv.style.display === 'none') cv.style.display = 'block';
-}
-
-function setUniforms(cell) {
-  var gl = G.gl, u = G.u, s = S, bl = s.blobs, n = Math.min(MAXB, bl.length), i;
-  for (i = 0; i < n; i++) {
-    var b = bl[i];
-    ubuf[i * 4] = b.x; ubuf[i * 4 + 1] = b.y; ubuf[i * 4 + 2] = b.z; ubuf[i * 4 + 3] = b.rr; tbuf[i] = b.T;
-  }
-  gl.uniform1f(u.uA, s.A); gl.uniform1f(u.uTime, s.t); gl.uniform1f(u.uSl, s.sl * 2.2); gl.uniform1f(u.KS, 0.03 + 0.15 * s.rs);
-  gl.uniform1i(u.uN, n); gl.uniform1i(u.uSteps, state.isMobile ? 30 : 40);
-  gl.uniform4fv(u.uB, ubuf); gl.uniform1fv(u.uT, tbuf);
-  gl.uniform3fv(u.uHotC, PC[0]); gl.uniform3fv(u.uCoolC, PC[1]); gl.uniform3fv(u.uLiqT, PC[2]); gl.uniform3fv(u.uLiqB, PC[3]); gl.uniform3fv(u.uGlow, PC[4]);
-  gl.uniform3f(u.uCam, s.cam.x, s.cam.y, 4.2);
-  gl.uniform4f(u.uTouch, s.stir.x, s.stir.y, s.stir.glow, 0);
-}
-
-function draw3D() {
-  var gl = G.gl, u = G.u;
-  var cols = state.COLS, rows = state.ROWS;
-  if (cols < 2 || rows < 2) return;
-  if (G.cols !== cols || G.rows !== rows) cellTarget(cols, rows);
-  gl.useProgram(G.prog); gl.bindVertexArray(G.vao);
-  setUniforms();
-  // collect whichever cell reads the GPU has finished (three PBOs in rotation, so one can be
-  // issued every frame and none is rewritten in the frame it was read)
-  var ring = G.ring, k, slot, free = null;
-  for (k = 0; k < ring.length; k++) {
-    slot = ring[k];
-    if (slot.cool > 0) slot.cool--;
-    if (!slot.sync) { if (!free && slot.cool === 0) free = slot; continue; }
-    var st = gl.clientWaitSync(slot.sync, 0, 0);
-    if (st === gl.ALREADY_SIGNALED || st === gl.CONDITION_SATISFIED) {
-      if (slot.seq > G.got) {
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
-        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, G.data);
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-        G.got = slot.seq; G.ready = true;
-      }
-      gl.deleteSync(slot.sync); slot.sync = null; slot.cool = 0;
-    } else if (st === gl.WAIT_FAILED) { gl.deleteSync(slot.sync); slot.sync = null; slot.cool = 0; }
-  }
-  // the text grid's rectangle inside the canvas, in uv with y up
-  var cw = G.cssW, ch = G.cssH;
-  var rx = 0, rw = cols * state.CHAR_W / cw, rh = rows * state.CHAR_H / ch, ry = 1 - (state.NAV_H / ch) - rh;
-  // A slow frame (software GL, a recorder stepping frames) queues several frames in the GPU
-  // process, and an async read then shows the wax where it was a few frames ago. There the
-  // stall of a blocking read costs nothing, so read this frame's cells directly.
-  var direct = Q.ema > 70 || !!window.__lavalamp3dSync;
-  if (direct) {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, G.fbo);
-    gl.viewport(0, 0, cols, rows);
-    gl.uniform1f(u.uCell, 1); gl.uniform4f(u.uRect, 0, 0, 1, 1);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, G.spbo);
-    gl.readPixels(0, 0, cols, rows, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, G.data);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    G.got = ++G.seq; G.ready = true;
-  } else if (free) {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, G.fbo);
-    gl.viewport(0, 0, cols, rows);
-    gl.uniform1f(u.uCell, 1); gl.uniform4f(u.uRect, 0, 0, 1, 1);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    if (free) {
-      // orphan the store first: Chrome keeps a shadow copy per fenced write and complains
-      // (and drops to a stalling read) if the same store is written again
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, free.pbo);
-      gl.bufferData(gl.PIXEL_PACK_BUFFER, cols * rows * 4, gl.STREAM_READ);
-      gl.readPixels(0, 0, cols, rows, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      free.sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); free.seq = ++G.seq;
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  }
-  // the lamp itself. uv 0..1 over the text grid maps to the tank, so extend it to the whole canvas
-  gl.viewport(0, 0, G.bw, G.bh);
-  gl.uniform1f(u.uCell, 0);
-  gl.uniform4f(u.uRect, -rx / rw, -ry / rh, 1 / rw, 1 / rh);
-  gl.drawArrays(gl.TRIANGLES, 0, 3);
-  gl.flush();
-}
-
-// ---- the text ----------------------------------------------------------------------
-var RAMP_W = ':;~+=oxea*%#&8@$';
-var RAMP_L = ".'.,.:;";
-var MASK = null;
-function text(str, x, y, r, g, b, a) {
-  for (var i = 0; i < str.length; i++) if (str.charCodeAt(i) !== 32 && x + i >= 0 && x + i < state.COLS) drawChar(str[i], x + i, y, r, g, b, a);
-}
+// lights (view space: x right, y up, z into the screen)
+var KX = -0.50, KY = 0.58, KZ = -0.64;
+(function () { var l = Math.hypot(KX, KY, KZ); KX /= l; KY /= l; KZ /= l; })();
+var HXh = KX, HYh = KY, HZh = KZ - 1;
+(function () { var l = Math.hypot(HXh, HYh, HZh); HXh /= l; HYh /= l; HZh /= l; })();
+var C_PIPE = 124, C_SL = 47, C_BS = 92, C_EQ = 61, C_DASH = 45, C_US = 95, C_DOT = 46, C_COL = 58, C_TIL = 126,
+  C_O = 111, C_LP = 40, C_RP = 41, C_SEMI = 59, C_COMMA = 44, C_APOS = 39;
 
 function renderLavalamp3d() {
   clearCanvas();
-  if (!S || !G || S.gridW !== state.COLS || S.gridH !== state.ROWS || S.cw !== state.CHAR_W) initLavalamp3d();
-  var W = state.COLS, H = state.ROWS, s = S, i, x, y;
+  if (!G || !S || G.w !== state.COLS || G.h !== state.ROWS || G.cw !== state.CHAR_W) initLavalamp3d();
+  var t0 = performance.now();
+  var g = G, s = S, W = g.w, H = g.h, cw = g.cw, ch = g.ch, i;
   var active = state.currentMode === MODE;
-  var dt = clamp(state.time - s.lastT, 0, 0.05); s.lastT = state.time;
-  if (dt <= 0) dt = 1 / 60;
 
-  // input: pointer in tank units (x: -A..A, y: -1..1 up)
-  var px = (pointer.gx / W * 2 - 1) * s.A, py = 1 - pointer.gy / H * 2;
-  var st = s.stir;
+  // clock
+  var now = state.time;
+  if (now < s.lastT) s.lastT = now;
+  var dt = Math.min(now - s.lastT, 0.1); s.lastT = now;
+
+  // view: the whole lamp fits the screen; zooming in closes on the glass
+  var PW = W * cw, PH = H * ch;
+  zoomIdle += dt;
+  if (zoomIdle > 12) userZoom += (1 - userZoom) * Math.min(dt * 0.25, 1);
+  var zk = smooth(1, 2.2, userZoom);
+  var wide = PW > PH * 1.2;   // a wide screen stands close, on the glass; zooming out shows the whole lamp
+  V.scale = Math.min(PH / (wide ? 2.36 : 3.8), PW / 1.62) * userZoom;
+  V.vc = wide ? 1.9 - 0.3 * smooth(0.95, 0.64, userZoom) : 1.52 + 0.38 * zk; V.x0 = PW / 2; V.y0 = PH * 0.5;
+  V.ct = Math.cos(s.tilt); V.st = Math.sin(s.tilt); V.ok = true;
+  var scale = V.scale, ct = V.ct, st = V.st;
+
+  // input
+  var d = s.drag;
   if (pointer.clicked && active) {
     pointer.clicked = false;
-    var cx = clamp(pointer.gx | 0, 0, W - 1), cy = clamp(pointer.gy | 0, 0, H - 1);
-    var wax = G.ready && G.data && G.cols === W && G.data[((H - 1 - cy) * W + cx) * 4 + 3] > 40;
-    if (wax || !dropBlob(px, py)) nextPalette();
-    st.glow = 1;
-  } else if (pointer.down && active) {
-    if (!st.on) { st.on = true; st.x = px; st.y = py; st.vx = 0; st.vy = 0; st.heat = 0; }
-    var vx = clamp((px - st.x) / dt, -3, 3), vy = clamp((py - st.y) / dt, -3, 3);
-    var kf = 1 - Math.exp(-12 * dt);
-    st.vx += (vx - st.vx) * kf; st.vy += (vy - st.vy) * kf;
-    st.x = px; st.y = py;
-    var sp = Math.hypot(st.vx, st.vy);
-    st.heat += ((sp < 0.25 ? 1 : 0.35) - st.heat) * (1 - Math.exp(-3 * dt));
-    st.glow += (1 - st.glow) * (1 - Math.exp(-6 * dt));
-  } else {
-    st.on = false; st.heat = 0;
-  }
-  if (!st.on) st.glow *= Math.exp(-2.2 * dt);
+    if (state.time > pinchUntil) tap(pointer.x, pointer.y - state.NAV_H);
+    d.on = false; s.tiltGoal = 0;
+  } else if (pointer.down && active && pinch0 <= 0 && state.time > pinchUntil) {
+    toLamp(pointer.x, pointer.y - state.NAV_H, _p);
+    if (!d.on) { d.on = true; d.vu = 0; d.vv = 0; d.px = pointer.x; d.u = _p[0]; d.v = _p[1]; }
+    if (dt > 0) {
+      var kf = 1 - Math.exp(-14 * dt);
+      d.vu += (clamp((_p[0] - d.u) / dt, -3, 3) - d.vu) * kf;
+      d.vv += (clamp((_p[1] - d.v) / dt, -3, 3) - d.vv) * kf;
+      var pxv = (pointer.x - d.px) / dt / scale;
+      s.tiltGoal = clamp(-pxv * 0.13, -0.24, 0.24);
+      s.yawV += (clamp(pxv * 1.6, -3, 3) - s.yawV) * (1 - Math.exp(-5 * dt));
+    }
+    d.u = _p[0]; d.v = _p[1]; d.px = pointer.x;
+  } else { d.on = false; s.tiltGoal = 0; }
 
-  // tilt: the phone if it reports one, otherwise nothing (drags slosh through the flow)
-  var kt = 1 - Math.exp(-4 * dt);
-  s.tilt.x += ((tiltLive ? tiltRaw.x : 0) - s.tilt.x) * kt;
-  s.tilt.y += ((tiltLive ? tiltRaw.y : 0) - s.tilt.y) * kt;
-  var camX = tiltLive ? s.tilt.x * 0.55 : (state.isMobile ? 0 : clamp(px / s.A, -1, 1) * 0.16) + s.sl * 0.5;
-  var camY = tiltLive ? -s.tilt.y * 0.3 : (state.isMobile ? 0 : clamp(py, -1, 1) * 0.1);
-  s.cam.x += (camX - s.cam.x) * (1 - Math.exp(-2.5 * dt)); s.cam.y += (camY - s.cam.y) * (1 - Math.exp(-2.5 * dt));
-
-  if (!window.__lavalamp3dFreeze) step(dt);   // test hook: hold the wax still
+  s.acc += dt;
+  var steps = 0;
+  while (s.acc >= STEP && steps < 4) { simStep(); s.acc -= STEP; steps++; }
+  if (s.acc > STEP) s.acc = 0;
   palette(dt);
+  buildTiles();
 
-  var ok = G.gl && !G.dead && !G.lost;
-  if (ok) {
-    govern();
-    if (window.__lavalamp3dScale) Q.scale = clamp(+window.__lavalamp3dScale, 0.05, 1);   // test hook: pin the 3D resolution
-    layout(); draw3D();
-  }
+  var hot = PC[0], cool = PC[1], liqT = PC[2], liqB = PC[3], glow = PC[4];
+  var hr = hot[0], hg = hot[1], hb = hot[2], cr = cool[0], cg = cool[1], cb = cool[2];
+  var gr = glow[0], gg = glow[1], gb = glow[2];
+  var t = s.t, lampHeat = 0.75 + 0.25 * s.heat + 0.03 * Math.sin(t * 1.3);
+  var bulbY = Y0 - 0.16;
+  var gc = g.c, gR = g.r, gG = g.g, gB = g.b, gz = g.z, hs = g.hs;
+  var cellU = cw / scale, e = 0.022;
+  var x, y, idx = 0;
 
-  var label = W > 110 ? '[lavalamp3d] drag:stir hold:heat tap liquid:blob tap wax:palette tilt:slosh' : W > 60 ? 'drag:stir hold:heat tap:blob/palette tilt:slosh' : 'drag:stir tap:blob';
-  var data = ok && G.ready && G.cols === W && G.rows === H ? G.data : null;
-  var t = s.t;
-  if (data) {
-    if (!MASK || MASK.length !== W * H) MASK = new Uint8Array(W * H);
-    for (y = 0; y < H; y++) { var ro = (H - 1 - y) * W * 4 + 3, mo = y * W; for (x = 0; x < W; x++) MASK[mo + x] = data[ro + x * 4] > 40 ? 1 : 0; }
-    for (y = 0; y < H; y++) {
-      var row = (H - 1 - y) * W * 4;
-      var x1 = y === H - 1 ? Math.max(0, W - label.length - 2) : W;
-      for (x = 0; x < x1; x++) {
-        var o = row + x * 4, m = y * W + x;
-        var r = data[o], g = data[o + 1], b = data[o + 2], a = data[o + 3];
-        var lum = (0.3 * r + 0.59 * g + 0.11 * b) / 255;
-        if (MASK[m]) {
-          var L = x > 0 ? MASK[m - 1] : 1, Rr = x < W - 1 ? MASK[m + 1] : 1, U = y > 0 ? MASK[m - W] : 1, D = y < H - 1 ? MASK[m + W] : 1;
-          var heat = (a / 255 - 0.3) / 0.7, ch, al, wm;
-          if (L + Rr + U + D < 4) {
-            // the skin of the wax
-            var gx = Rr - L, gy = D - U;
-            if (gx !== 0 && gy !== 0) ch = gx * gy > 0 ? '/' : '\\';
-            else if (gy !== 0) ch = gy > 0 ? '_' : '-';
-            else if (gx !== 0) ch = gx > 0 ? '(' : ')';
-            else ch = '+';
-            wm = 0.62; al = 0.95;
-          } else {
-            // isotherms: a thin line wherever the heat steps between this cell and the next
-            var hq = Math.floor(a * 0.034 - t * 0.12 + lum * 1.2);
-            var hr = x < W - 1 ? Math.floor(data[o + 7] * 0.034 - t * 0.12 + lum * 1.2) : hq;
-            var hd = y < H - 1 ? Math.floor(data[o - W * 4 + 3] * 0.034 - t * 0.12 + lum * 1.2) : hq;
-            if (hq !== hr || hq !== hd) { ch = hq !== hd ? '~' : ':'; wm = 0.55; al = 0.85; }
-            else {
-              var hs2 = ((x * 73856093) ^ (y * 19349663)) >>> 0;
-              var jit = Math.sin(t * 0.7 + (hs2 & 255) * 0.0246) * 0.55;
-              var li = (Math.pow(lum, 0.85) * RAMP_W.length + jit) | 0; li = li < 0 ? 0 : li >= RAMP_W.length ? RAMP_W.length - 1 : li;
-              ch = RAMP_W[li]; wm = 0.16 + 0.5 * lum; al = 0.34 + 0.6 * lum;
+  for (y = 0; y < H; y++) {
+    var Vy = (V.y0 - (y + 0.5) * ch) / scale + V.vc;
+    for (x = 0; x < W; x++, idx++) {
+      var U = ((x + 0.5) * cw - V.x0) / scale;
+      var u = U * ct - Vy * st, v = U * st + Vy * ct;
+      var hsh = hs[idx], code = 0, R = 0, Gc = 0, B = 0, lum;
+      gz[idx] = -99;
+      var au = u < 0 ? -u : u;
+      var inLamp = false, pr = 0;
+      if (v >= 0 && v < TOP && Vy > -0.02) {
+        var pi = (v / TOP * NP) | 0;
+        pr = PR[pi];
+        inLamp = au < pr;
+      }
+
+      if (inLamp && v >= Y0 && v <= Y1) {
+        // ---------------- glass ----------------
+        var ri = pr - WALL, sN = u / pr, edge = au / pr;
+        var slope = PD[pi];
+        // highlights that sit on the glass, in front of everything inside it
+        var k1 = (sN + 0.60) / 0.075, k2 = (sN - 0.74) / 0.06;
+        var vfade = smooth(Y0, Y0 + 0.25, v) * smooth(Y1, Y1 - 0.2, v);
+        var streak = (Math.exp(-k1 * k1) * 0.62 + Math.exp(-k2 * k2) * 0.2) * vfade * (0.75 + 0.25 * Math.sin(v * 9 + 1));
+        if (au >= ri) {
+          // the wall of the bottle, seen edge on
+          lum = 0.5 + 0.3 * lampHeat * smooth(Y1, Y0, v) + (u < 0 ? 0.16 : 0);
+          code = (slope * (u < 0 ? -1 : 1) > 0.28) ? C_SL : (slope * (u < 0 ? -1 : 1) < -0.28 ? C_BS : (u < 0 ? C_LP : C_RP));
+          if (slope > -0.12 && slope < 0.12) code = C_PIPE;
+          R = lum * (0.55 + 0.45 * gr); Gc = lum * (0.55 + 0.45 * gg); B = lum * (0.6 + 0.4 * gb);
+        } else {
+          var zi = Math.sqrt(ri * ri - u * u), hit = false, z = -zi, dmin = 9, dd = 9;
+          var tx = ((u + HX) * 10) | 0, ty = ((v - 0.9) * 10) | 0;
+          cN = 0;
+          if (tx >= 0 && tx < TW && ty >= 0 && ty < TH) { var tt = ty * TW + tx; cN = TN[tt]; cO = tt * TC; }
+          if (cN) {
+            var zs = 9, k, kb;
+            for (k = 0; k < cN; k++) { kb = TL[cO + k]; var zz = VZ[kb] - VR[kb] - KS; if (zz < zs) zs = zz; }
+            if (zs > z) z = zs;
+            for (k = 0; k < 16 && z < zi; k++) {
+              dd = field(u, v, z);
+              if (dd < dmin) dmin = dd;
+              if (dd < 0.01) { hit = true; break; }
+              z += dd;
             }
           }
-          drawChar(ch, x, y, (r + (255 - r) * wm) | 0, (g + (255 - g) * wm) | 0, (b + (255 - b) * wm) | 0, al);
-        } else {
-          // the liquid: a dust of marks that thickens where it glows
-          var hsh = ((x * 374761393 + y * 668265263) ^ ((x * y) << 3)) >>> 0; hsh = (hsh ^ (hsh >>> 13)) * 1274126177 >>> 0;
-          var tw = (hsh & 1023) / 1023;
-          var v = lum * 1.9 + 0.1 * Math.sin(t * (0.4 + tw) + tw * 40);
-          if (tw > Math.min(0.24, 0.03 + v * v * 1.5)) continue;
-          var qi = clamp((v * 1.9 * RAMP_L.length) | 0, 0, RAMP_L.length - 1);
-          var lc = RAMP_L[qi];
-          var bo = 1.7;
-          drawChar(lc, x, y, Math.min(255, r * bo + 26) | 0, Math.min(255, g * bo + 26) | 0, Math.min(255, b * bo + 30) | 0, 0.55);
+          var lt = (v - Y0) / (Y1 - Y0), fres = edge * edge * edge;
+          var bdx = u, bdy = v - bulbY;
+          if (hit) {
+            // ---------------- wax ----------------
+            var nx = field(u + e, v, z) - dd, ny = field(u, v + e, z) - dd, nz = field(u, v, z + e) - dd;
+            var nl = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) + 1e-6); nx *= nl; ny *= nl; nz *= nl;
+            if (z <= -zi + 1e-4) { nx *= 0.3; ny *= 0.3; nz = -1; }   // pressed flat against the glass
+            // temperature: the blobs that own this point
+            var wsum = 0, Tm = 0, fl = 0;
+            for (k = 0; k < cN; k++) {
+              kb = TL[cO + k];
+              var qx = u - VX[kb], qy = v - VY[kb], qz = z - VZ[kb];
+              var w = 1 - (Math.sqrt(qx * qx + qy * qy + qz * qz) - VR[kb]) / (KS * 1.6);
+              if (w > 0) { w *= w; wsum += w; Tm += w * bT[kb]; fl += w * bFlash[kb]; }
+            }
+            if (wsum > 0) { Tm /= wsum; fl /= wsum; } else Tm = 0.5;
+            var Tk = smooth(0.12, 0.95, Tm);
+            // bulb below, key light above left, a rim where the wax turns away, liquid in front
+            var bl = Math.sqrt(bdx * bdx + bdy * bdy + z * z) + 1e-5;
+            var nb = -(nx * bdx + ny * bdy + nz * z) / bl; if (nb < 0) nb = 0;
+            var nk = nx * KX + ny * KY + nz * KZ; if (nk < 0) nk = 0;
+            var rim = 1 + nz; rim = rim < 0 ? 0 : rim * rim;
+            var sp = nx * HXh + ny * HYh + nz * HZh; sp = sp > 0 ? Math.pow(sp, 22) : 0;
+            var dep = (z + zi) / (2 * zi + 1e-5);
+            lum = 0.44 + 0.2 * Tk + lampHeat * 0.85 * nb / (1 + 1.1 * bl * bl) + 0.36 * nk + 0.3 * rim * (0.5 + 0.5 * Tk);
+            lum *= 1 - 0.36 * dep;
+            lum += sp * 0.5 + fl * 0.3 + streak * 0.55 + fres * 0.25;
+            if (lum > 1) lum = 1;
+            code = LUT[(lum * 256) | 0];
+            var cm = 0.7 + 0.6 * lum, wr = cr + (hr - cr) * Tk, wg = cg + (hg - cg) * Tk, wb = cb + (hb - cb) * Tk;
+            var wh = sp * 0.6 + streak * 0.6 + fl * 0.25 + fres * 0.3 + (lum > 0.8 ? (lum - 0.8) * 1.2 : 0);
+            // far wax takes on the liquid's colour
+            var lq = dep * 0.45;
+            R = (wr + (liqT[0] * 1.6 - wr) * lq) * cm + wh; Gc = (wg + (liqT[1] * 1.6 - wg) * lq) * cm + wh; B = (wb + (liqT[2] * 1.6 - wb) * lq) * cm + wh;
+            gz[idx] = z;
+          } else {
+            // ---------------- liquid ----------------
+            var hgl = lampHeat * 0.9 / (1 + 5.5 * (bdx * bdx * 0.7 + bdy * bdy));
+            var halo = dmin < 9 ? Math.exp(-dmin * 9) * 0.34 : 0;
+            lum = 0.10 + 0.05 * (1 - lt) + hgl * 0.42 + halo + fres * 0.34 + streak;
+            lum += (hsh - 0.5) * 0.05;
+            if (lum > 1) lum = 1;
+            code = streak > 0.3 ? (hsh < 0.75 ? C_PIPE : C_COL) : LUT[((lum - halo * 0.8) * 0.24 * 256) | 0];
+            var lr = liqB[0] + (liqT[0] - liqB[0]) * lt, lg = liqB[1] + (liqT[1] - liqB[1]) * lt, lb = liqB[2] + (liqT[2] - liqB[2]) * lt;
+            var lm = 0.8 + 1.5 * lum, ga = hgl * 0.55 + halo * 1.5, lw = streak * 0.85 + fres * 0.32;
+            R = lr * lm + gr * ga + lw; Gc = lg * lm + gg * ga + lw; B = lb * lm + gb * ga + lw;
+            gz[idx] = 99;
+          }
+        }
+      } else if (inLamp) {
+        // ---------------- metal base and cap ----------------
+        var ms = u / pr, mz = Math.sqrt(1 - ms * ms), md = PD[(v / TOP * NP) | 0], ml = 1 / Math.sqrt(1 + md * md);
+        var mnx = ms * ml, mny = -md * ml, mnz = -mz * ml;
+        var mk = mnx * KX + mny * KY + mnz * KZ; if (mk < 0) mk = 0;
+        var b1 = (ms + 0.52) / 0.13, b2 = (ms - 0.34) / 0.07, b3 = (ms - 0.8) / 0.08;
+        var band = Math.exp(-b1 * b1) * 0.6 + Math.exp(-b2 * b2) * 0.22 + Math.exp(-b3 * b3) * 0.12;
+        // the cup under the glass and the cap above it catch the wax's light
+        var up = v < Y0 ? smooth(0.5, Y0, v) : smooth(TOP, Y1, v) * 0.5;
+        lum = 0.07 + 0.24 * mk + band * (0.5 + 0.4 * mny) + up * lampHeat * 0.26 * mz;
+        lum += (hsh - 0.5) * 0.03;
+        var rowU = cellU * ch / cw * 1.05;
+        var seam = (v < Y0 && v > Y0 - rowU) || (v > Y1 && v < Y1 + rowU) || (v > 0.40 && v < 0.40 + rowU);
+        if (seam) lum = lum * 0.7 + 0.42;
+        lum = clamp(lum, 0.04, 1);
+        code = seam ? C_EQ : (au > pr - cellU * 0.9 ? (md * (u < 0 ? -1 : 1) > 0.3 ? C_SL : md * (u < 0 ? -1 : 1) < -0.3 ? C_BS : C_PIPE) : METAL[clamp((lum * 1.5 * METAL.length) | 0, 0, METAL.length - 1)]);
+        var mm = 0.3 + 1.0 * lum, tint = up * 0.55 * lampHeat;
+        R = (0.66 + (gr - 0.66) * tint) * mm; Gc = (0.68 + (gg - 0.68) * tint) * mm; B = (0.76 + (gb - 0.76) * tint) * mm;
+      } else if (Vy < 0) {
+        // ---------------- table ----------------
+        var tq = U * U / 1.9 + Vy * Vy / 0.085, tl = lampHeat * 0.62 / (1 + tq * 2.6);
+        var sh = Math.exp(-(U * U / 0.3 + Vy * Vy / 0.006)) * 0.8;   // the base's own shadow
+        lum = (0.03 + tl) * (1 - sh);
+        // a soft mirror of the glowing glass
+        var mv = -Vy * 3.2 + 0.55, mrr = 0.5 - 0.09 * (mv - Y0);
+        if (mv > Y0 && mv < Y1 && (U < 0 ? -U : U) < mrr) lum += 0.13 * lampHeat * (1 - (mv - Y0) / (Y1 - Y0)) * (0.6 + 0.4 * Math.sin(U * 40 + t * 0.7 + Vy * 30));
+        if (hsh > 0.28 + lum * 3.2) code = 0;
+        else {
+          code = lum > 0.42 ? C_EQ : lum > 0.24 ? (hsh < 0.5 * (0.28 + lum * 3.2) ? C_EQ : C_DASH) : lum > 0.11 ? (hsh < 0.3 ? C_TIL : C_DASH) : (hsh < 0.12 ? C_US : hsh < 0.2 ? C_DASH : C_DOT);
+          var tm = 0.2 + 1.7 * lum;
+          R = (0.25 + 0.75 * gr) * tm; Gc = (0.22 + 0.78 * gg) * tm; B = (0.3 + 0.7 * gb) * tm;
+        }
+        if (Vy > -cellU * ch / cw && code === 0) { code = C_US; R = 0.2 + 0.2 * gr; Gc = 0.2 + 0.2 * gg; B = 0.26 + 0.2 * gb; }
+      } else {
+        // ---------------- wall ----------------
+        var wy = v < 1.15 ? v - 1.15 : v > 2.55 ? v - 2.55 : 0, wx = au - 0.42; if (wx < 0) wx = 0;
+        var wd2 = wx * wx + wy * wy * 0.7;
+        var wgl = lampHeat / (1 + wd2 * 2.3);
+        lum = 0.02 + 0.34 * wgl * wgl + 0.1 * wgl;
+        var dens = 0.06 + 0.5 * wgl + 0.9 * wgl * wgl;
+        if (hsh < dens) {
+          var h2 = hsh / dens;
+          code = lum > 0.2 ? (h2 < 0.3 ? C_SEMI : h2 < 0.75 ? C_COL : C_DOT) : lum > 0.1 ? (h2 < 0.25 ? C_COL : h2 < 0.4 ? C_APOS : C_DOT) : (h2 < 0.8 ? C_DOT : C_COMMA);
+          var wm = 0.22 + 2.0 * lum, wl = smooth(0.4, 3.2, v);
+          R = (gr * 0.75 + liqT[0] * 0.8 * wl) * wm + 0.05; Gc = (gg * 0.75 + liqT[1] * 0.8 * wl) * wm + 0.05; B = (gb * 0.75 + liqT[2] * 0.8 * wl) * wm + 0.07;
         }
       }
+      gc[idx] = code; gR[idx] = R; gG[idx] = Gc; gB[idx] = B;
     }
-    // bubbles
-    var bub = s.bubbles, gl2 = PC[4];
-    for (i = 0; i < bub.length; i++) {
-      var q = bub[i];
-      q.y -= q.v * dt; q.x += (Math.sin(t * 1.3 + q.ph) * 1.2 + s.flowX * 14) * dt;
-      if (q.y < -1) { q.y = H + Math.random() * 3; q.x = Math.random() * W; q.v = 1.5 + Math.random() * 4; }
-      if (q.x < 0) q.x += W; else if (q.x >= W) q.x -= W;
-      var bx = q.x | 0, by = q.y | 0;
-      if (by < 0 || by >= H - 1 || MASK[by * W + bx]) continue;
-      var bc = q.s < 0.3 ? 'o' : q.s < 0.45 ? 'O' : q.s < 0.75 ? '.' : "'";
-      var ba = 0.35 + 0.45 * (1 - by / H);
-      drawChar(bc, bx, by, (150 + 105 * gl2[0]) | 0, (150 + 105 * gl2[1]) | 0, (150 + 105 * gl2[2]) | 0, ba);
-    }
-  } else if (!ok) {
-    // no WebGL2 (or the context is gone): say so instead of a blank page
-    var msg = 'lavalamp3d needs WebGL2';
-    text(msg, (W - msg.length) >> 1, H >> 1, 255, 150, 90, 0.9);
   }
 
-  text(label, W - label.length - 1, H - 1, 190, 180, 200, 0.55);
+  // bubbles in the liquid (hidden behind wax that is nearer than they are)
+  var cyw = Math.cos(s.yaw), syw = Math.sin(s.yaw);
+  for (i = 0; i < NBUB; i++) {
+    var bu = ux[i] * cyw - uz[i] * syw, bzv = ux[i] * syw + uz[i] * cyw, bv = uy[i];
+    var bU = bu * ct + bv * st, bV = -bu * st + bv * ct;
+    var bc = Math.floor((V.x0 + bU * scale) / cw), brw = Math.floor((V.y0 - (bV - V.vc) * scale) / ch);
+    if (bc < 0 || bc >= W || brw < 0 || brw >= H) continue;
+    var bi = brw * W + bc;
+    if (gz[bi] < bzv) continue;
+    var near = 0.6 + 0.4 * (0.5 - bzv);
+    gc[bi] = us[i] > 0.17 ? C_O : us[i] > 0.12 ? 42 : C_DOT;
+    gR[bi] = (0.5 + 0.5 * gr) * near; gG[bi] = (0.5 + 0.5 * gg) * near; gB[bi] = (0.55 + 0.45 * gb) * near;
+  }
+
+  // paint
+  var n = W * H, chars = 0;
+  for (i = 0; i < n; i++) {
+    var c = gc[i];
+    if (!c) continue;
+    chars++;
+    var rr = gR[i], gq = gG[i], bq = gB[i];
+    drawChar(CH[c], i % W, (i / W) | 0, rr >= 1 ? 255 : rr <= 0 ? 0 : (rr * 255) | 0, gq >= 1 ? 255 : gq <= 0 ? 0 : (gq * 255) | 0, bq >= 1 ? 255 : bq <= 0 ? 0 : (bq * 255) | 0, 1);
+  }
+  perf.chars = chars;
+  var ms = performance.now() - t0;
+  perf.ms += (ms - perf.ms) * (perf.ms ? 0.08 : 1);
 }
 
 registerMode(MODE, { init: initLavalamp3d, render: renderLavalamp3d, cleanup: cleanupLavalamp3d });
