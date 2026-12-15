@@ -295,6 +295,7 @@ export var glows = {
   penrose: { color: 'rgba(190,150,255,0.34)', blur: 13 },
   foil: { color: 'rgba(255,255,255,0.40)', blur: 14 },
   silk: { color: 'rgba(255,170,220,0.30)', blur: 12 },
+  lavalamp3d: { color: 'rgba(255,120,70,0.3)', blur: 12 },
 };
 
 var glowCanvas = null;
