@@ -125,7 +125,7 @@ function newSim() {
   var s = {
     th: new Float64Array(N), om: new Float64Array(N), kin: new Uint8Array(N), bx: new Float64Array(N), by: new Float64Array(N),
     flash: new Float32Array(N), lift: null, time: 0, quiet: 0, lastLift: 0, userAt: -100, acc: 0, lastT: state.time,
-    yaw: 0.62, pitch: state.isMobile ? 0.5 : 0.3, yawV: 0, pitchV: 0, idleDir: 1, idleAt: 0, zoom: 1, offX: 0, offY: 0,
+    yaw: state.isMobile ? 1.0 : 0.62, pitch: state.isMobile ? 0.5 : 0.3, yawV: 0, pitchV: 0, idleDir: 1, idleAt: 0, zoom: 1, offX: 0, offY: 0,
     fin: 0, finFrom: new Float32Array(FIN[0]), finT: 1,
     sp: new Float32Array(64 * 7), spN: 0, hits: 0
   };
@@ -396,7 +396,7 @@ function passBalls() {
         trace(px, py, pz, dx + 2 * ndv * nx, dy + 2 * ndv * ny, dz + 2 * ndv * nz, k);
         // a mirror with a satin sheen: the reflection, plus the key light wrapped round the ball
         var f = 1 - ndv, fr = f * f; fr = fr * fr * f * (0.4 + 0.6 * km);
-        var nl = nx * LX + ny * LY + nz * LZ, df = (kd + 0.42 * km) * (0.16 + 0.84 * (nl > 0 ? nl : 0)) + 0.1 * km * (ny + 1) + fl, mk = km * 0.7 * (1 - fr);
+        var nl = nx * LX + ny * LY + nz * LZ, df = (kd + 0.42 * km) * (0.16 + 0.84 * (nl > 0 ? nl : 0)) + km * (0.13 + 0.07 * ny + 0.3 * f * f * f) + fl, mk = km * 0.7 * (1 - fr);
         _r = _r * (tr * mk + fr) + tr * df; _g = _g * (tg * mk + fr) + tg * df; _b = _b * (tb * mk + fr) + tb * df;
         put(id, 1, NR - 1, t);
         if (ndv < 0.2 && g.code[id]) {
