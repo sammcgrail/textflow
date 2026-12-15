@@ -294,6 +294,7 @@ export var glows = {
                                                         // glow is NOT this mode's cost, glyph count is
   penrose: { color: 'rgba(190,150,255,0.34)', blur: 13 },
   foil: { color: 'rgba(255,255,255,0.40)', blur: 14 },
+  fractaldive: { color: 'rgba(170,190,255,0.3)', blur: 9 },
 };
 
 var glowCanvas = null;

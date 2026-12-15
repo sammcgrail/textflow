@@ -41,7 +41,8 @@ var SIMULATION_MODES = [
   'trogdor', 'dragonflow', 'firebreath', 'badapple', 'badapple60', 'xorvisc', 'borromean', 'chwazi', 'marten', 'starvester', 'petals', 'tinyrainbows', 'echo',
   'cyclical', 'sandpile', 'forest', 'lenia', 'fractalvid', 'fractseed', 'lanterns',
   'escher', 'alhambra', 'circlelimit', 'marble', 'facet',
-    'flux', 'chasm', 'loom', 'penrose', 'foil', 'phyllo', 'ulam', 'yoheicoral', 'lighthouse', 'medusa', 'xmastree', 'carousel', 'knight', 'superknight', 'babymobile', 'clownfish', 'timber', 'nightdrive'
+    'flux', 'chasm', 'loom', 'penrose', 'foil', 'phyllo', 'ulam', 'yoheicoral', 'lighthouse', 'medusa', 'xmastree', 'carousel', 'knight', 'superknight', 'babymobile', 'clownfish', 'timber', 'nightdrive',
+    'fractaldive'
   ];
 
 var RETRO_MODES = [
