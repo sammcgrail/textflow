@@ -5,12 +5,12 @@ import { state } from '../core/state.js';
 import { resize } from '../core/canvas.js';
 
 // fractaldive: an endless dive into the Mandelbrot set, drawn only with characters.
-// Every cell of the grid is a glyph. Each cell knows how far it is from the set (the
-// distance estimate, in cells): on the set and its filaments the letters are heavy and burn
-// towards white, further out they thin to punctuation, and the log of that distance is also
-// a height field lit by a slowly turning light, so the filaments stand up as ridges. The
-// colour comes from a slowly cycling palette, banded by distance. No shader, no image: the
-// CPU does the maths and drawChar does the painting.
+// Every cell of the grid is a glyph, coloured by escape time. The escape times in view are
+// rank-equalised (a running histogram), so every frame uses the whole glyph ramp and the whole
+// palette however deep the dive is: slow escapes (close to the set) get heavy letters and burn
+// towards white, fast ones thin out to punctuation. The log of the distance estimate doubles as
+// a height field lit by a slowly turning light, so the filaments stand up as ridges. No shader,
+// no image: the CPU does the maths and drawChar does the painting.
 //
 // How it stays fast: the fractal is never iterated per frame. A "tile" (a sample buffer about
 // twice the grid in each direction) is computed for a scale one octave ahead of the camera, a few
@@ -19,9 +19,11 @@ import { resize } from '../core/canvas.js';
 // which costs the same whether a sample took 50 iterations or 5000. If the dive outruns
 // the builder, the zoom eases off until the next tile is ready.
 //
-// drag: steer (grab the picture)   tap: dive at that point   pinch / wheel: dive speed
-// Left alone, an autopilot steers along the shore of the set, and when the doubles run out
-// of digits (about 40 octaves down) the picture dissolves into a new dive.
+// Each dive heads for the centre of a tiny copy of the set (found offline by Newton's method,
+// good to the last digit of a double), so the view stays on the boundary all the way down.
+// When the copy itself comes into view, or the doubles run out of digits, the picture
+// dissolves into the next dive. Drag steers, a tap dives at that point, pinch / wheel sets
+// the speed; once steered, an autopilot keeps to the shore.
 
 var MODE = 'fractaldive';
 var TAU = Math.PI * 2;
@@ -31,25 +33,23 @@ var RAMP = ',:;!li1=+xvcr><}{][tzjneuao@#0&8%BQ$';
 var NR = RAMP.length;
 var MARGIN = 1.2;          // tile covers this much more than the view it is built for
 var QUAL = 0.8;            // samples per cell when a tile is about to be replaced
-var BASE_RATE = 0.42;      // octaves per second
+var BASE_RATE = 0.5;       // octaves per second
 var ROT_RATE = 0.02;       // rad per second
 var BAIL = 1e4;
 var PAL_N = 1024;
 
+// [re, im, view half-height at which the dive ends]: centres of small copies of the set that
+// sit out on the filaments (dendrites, the antenna, spiral arms), so the dive never has to
+// cross a big lake to reach them
 var DIVES = [
-  [-0.743643887037151, 0.131825904205330],
-  [0.2549870375144766, -0.0005679790528465],
-  [-1.25066, 0.02012],
-  [0.360240443437614, -0.641313061064803],
-  [-0.1011, 0.9563],
-  [-0.7453, 0.1127],
-  [-1.7497591451303665, 0.0000000036851380],
-  [-0.235125, 0.827215],
-  [0.432539867562512, 0.226118675951765],
-  [-0.8115312340458353, 0.2014296112433656],
-  [-0.748, 0.1],
-  [0.2929859127507, 0.6117848324958]
+  [-0.10385819284746897, 0.958446274042724, 2.5e-10],
+  [-1.5452019701204966, 1.7797814959401164e-06, 6e-11],
+  [-1.7842680663538995, 1.7231230791021696e-07, 9e-12],
+  [-0.5592826383703904, 0.6438958882195164, 3.5e-9],
+  [-0.16654147454165014, 1.040549110799344, 4e-8],
+  [-0.10387887361022537, 0.9584222003077816, 4e-9]
 ];
+var CB = 18, CN = 14 * CB;   // escape-time histogram: CB bins per octave of log2(iterations)
 
 var G = null;      // grid: w, h, cw, ch, asp, hash
 var S = null;      // sim: cur scene, old scene (dissolving out), next scene (being prepared)
@@ -73,7 +73,7 @@ function iterate(cx, cy, maxIter, floorLd) {
     if (m > BAIL) {
       // distance estimate |z| ln|z| / |z'|
       t = Math.log2(Math.sqrt(m / (dzx * dzx + dzy * dzy)) * 0.5 * Math.log(m));
-      _ld = t > floorLd ? t : floorLd; _tr = -1; _it = i;
+      _ld = t > floorLd ? t : floorLd; _tr = -1; _it = i + 4.73 - Math.log2(Math.log(m));   // smooth count (4.73: bailout 1e4)
       return;
     }
     if (m < trap) trap = m;
@@ -81,8 +81,8 @@ function iterate(cx, cy, maxIter, floorLd) {
     if (dx < 1e-12 && dx > -1e-12 && dy < 1e-12 && dy > -1e-12) { _ld = floorLd; _tr = trap; _it = i; return; }   // the orbit closed: inside
     if (++pc === pn) { pc = 0; pn += pn; px = zx; py = zy; }
   }
-  // out of iterations: as good as on the set
-  _ld = floorLd; _tr = -1; _it = maxIter;
+  // out of iterations: inside, as far as anyone can tell
+  _ld = floorLd; _tr = trap; _it = maxIter;
 }
 
 function newTile(cx, cy, h, rot, maxIter) {
@@ -91,7 +91,7 @@ function newTile(cx, cy, h, rot, maxIter) {
     cx: cx, cy: cy, h: h, ax: h * G.asp, rot: rot, c: Math.cos(rot), s: Math.sin(rot),
     bw: bw, bh: bh, ld: new Float32Array(n), tr: new Float32Array(n), it: new Float32Array(n), gx: new Float32Array(n), gy: new Float32Array(n),
     floorLd: Math.log2(2 * h / bh) - 2,      // a quarter of a sample: nearer than that is "on the set"
-    hist: new Uint32Array(128), maxIter: maxIter, next: 0, done: false, anchor: false,
+    hist: new Uint32Array(128), cdf: new Float32Array(CN + 2), maxIter: maxIter, next: 0, done: false, anchor: false,
     p98: 0, inside: 0, near: 0, bestX: cx, bestY: cy
   };
 }
@@ -105,13 +105,27 @@ function buildSome(T, until) {
     for (; i < stop; i++) {
       var u = ((i % bw + 0.5) / bw * 2 - 1) * ax, v = (((i / bw) | 0) + 0.5) / bh * 2 * h - h;
       iterate(T.cx + u * c - v * s, T.cy + u * s + v * c, mi, fl);
-      T.ld[i] = _ld; T.tr[i] = _tr; T.it[i] = Math.log(_it + 1);
+      T.ld[i] = _ld; T.tr[i] = _tr; T.it[i] = Math.log2((_it > 0 ? _it : 0) + 1);
       if (_tr < 0 && _it < mi) T.hist[(Math.log2(_it + 1) * 8) | 0]++;
     }
     if (performance.now() > until) break;
   }
   T.next = i;
   if (i >= n) finishTile(T);
+}
+
+// rank of each escape time among the tile's escaped samples (0 fastest .. 1 slowest)
+function buildCdf(T) {
+  var cdf = T.cdf, it = T.it, tr = T.tr, n = T.bw * T.bh, i, q, tot = 0, acc = 0;
+  for (q = 0; q < CN + 2; q++) cdf[q] = 0;
+  for (i = 0; i < n; i++) if (tr[i] < 0) { q = (it[i] * CB) | 0; cdf[q < CN ? q + 1 : CN + 1]++; tot++; }
+  if (!tot) tot = 1;
+  for (q = 1; q < CN + 2; q++) { acc += cdf[q]; cdf[q] = acc / tot; }
+  // spread of the middle 90%, in octaves of iterations: near zero means a flat picture
+  var lo = 0, hi = CN;
+  while (lo < CN && cdf[lo + 1] < 0.05) lo++;
+  while (hi > lo && cdf[hi] > 0.95) hi--;
+  T.spread = (hi - lo) / CB;
 }
 
 function finishTile(T) {
@@ -128,6 +142,7 @@ function finishTile(T) {
   // how deep the escapes ran (sets the next tile's iteration cap)
   var tot = 0, acc = 0, q;
   for (q = 0; q < 128; q++) tot += T.hist[q];
+  buildCdf(T);
   for (q = 0; q < 128 && acc < tot * 0.98; q++) acc += T.hist[q];
   T.p98 = Math.pow(2, q / 8);
   // autopilot: the block near the middle with the most shoreline, that is not a lake.
@@ -141,7 +156,7 @@ function finishTile(T) {
     if (tr[i] >= 0) ins++; else { if (it[i] < itLo) itLo = it[i]; if (it[i] > itHi) itHi = it[i]; }
     nearAll += clamp(1 - (ld[i] - cell) / 5.5, 0, 1);
   }
-  itHi = Math.min(itHi, Math.log(T.p98 + 1)); var itSpan = Math.max(1e-6, itHi - itLo);
+  itHi = Math.min(itHi, Math.log2(T.p98 + 1)); var itSpan = Math.max(1e-6, itHi - itLo);
   T.inside = ins / (n / 3); T.near = nearAll / (n / 3);
   for (var qy = 0; qy < NB; qy++) {
     for (var qx = 0; qx < NB; qx++) {
@@ -178,7 +193,7 @@ function newScene(k) {
   var d = DIVES[k % DIVES.length];
   var sc = {
     cx: -0.7, cy: 0, s: s0, s0: s0, rot: portrait ? Math.PI / 2 : 0,
-    tx: d[0], ty: d[1], A: null, P: null, B: null, age: 0, bored: 0, autoAt: (S ? S.time : 0) + 11, bottom: 0, dive: k
+    tx: d[0], ty: d[1], A: null, P: null, B: null, age: 0, bored: 0, autoAt: 0, steered: false, bottom: 0, dive: k, cdf: null, end: d[2]
   };
   sc.B = newTile(sc.cx, sc.cy, s0 * MARGIN, sc.rot, 200);
   sc.B.anchor = true;
@@ -219,9 +234,11 @@ function uncovered(sc, T) {
 
 function swapIn(sc) {
   sc.P = sc.A; sc.A = sc.B; sc.B = null;
-  // nothing to look at: all lake, all open water, or all dust
-  sc.bored = (sc.A.inside > 0.6 || sc.A.near < 0.04 || sc.A.near > 0.93) ? sc.bored + 1 : 0;
-  if (S.time > sc.autoAt) { sc.tx = sc.A.bestX; sc.ty = sc.A.bestY; }
+  if (!sc.cdf) sc.cdf = new Float32Array(sc.A.cdf);
+  // nothing to look at: a lake filling the view (the small copy the dive was heading for has
+  // arrived), or every sample escaping at the same time
+  sc.bored = ((sc.A.inside > 0.6 && sc.s < 1e-3) || sc.A.spread < 0.12) ? sc.bored + 1 : 0;
+  if (sc.steered && S.time > sc.autoAt) { sc.tx = sc.A.bestX; sc.ty = sc.A.bestY; }
 }
 
 function stepScene(sc, dt, live) {
@@ -229,6 +246,8 @@ function stepScene(sc, dt, live) {
   sc.rot += ROT_RATE * dt;
   var A = sc.A, B = sc.B;
   if (!A) return;
+  var ck = 1 - Math.exp(-2.2 * dt), cdf = sc.cdf, ac = A.cdf;
+  for (var q = 0; q < CN + 2; q++) cdf[q] += (ac[q] - cdf[q]) * ck;
   // the dive
   var rate = BASE_RATE * speed * clamp(sc.age / 2, 0, 1);
   var floor = A.h / (2 * MARGIN) / 1.5, hold = 1;
@@ -249,9 +268,9 @@ function stepScene(sc, dt, live) {
     startAnchor(sc);      // the tile under way is somewhere the camera no longer is
   }
   // the bottom: no deeper tile can be built, or there is nothing left to look at
-  var auto = S.time > sc.autoAt;
-  if (!sc.B && sc.s <= floor * 1.35) { sc.bottom += dt; if (sc.bottom > 1.2) nextDive(); }
-  else if (auto && sc.bored >= 3) nextDive();
+  if (!sc.B && sc.s <= floor * 1.35) { sc.bottom += dt; if (sc.bottom > 0.4) nextDive(); }
+  else if (!sc.steered && sc.s < sc.end) nextDive();
+  else if (sc.bored >= 3 && S.time > sc.autoAt && sc.age > 12) nextDive();
 }
 
 // ---- painting ------------------------------------------------------------------------
@@ -286,7 +305,7 @@ function mapTile(sc, T, M) {
   M.lx = Math.cos(la); M.ly = Math.sin(la);
   M.gs = (T.bh * sc.s) / (T.h * G.h);
   M.cell = Math.log2(2 * sc.s / G.h);
-  M.T = T;
+  M.T = T; M.cdf = sc.cdf;
 }
 
 var MA = {}, MP = {};
@@ -301,31 +320,34 @@ function shade(M, fi, fj, palShift) {
   var qn = q + (tx > 0.5 ? 1 : 0) + (ty > 0.5 ? bw : 0);
   var p, v, lum, tr = T.tr[qn];
   if (tr >= 0) {
-    // a lake (inside the set): a heavy, dim weave from how close the orbit came to zero
-    tr = Math.sqrt(tr);
-    v = tr * 5.5 + palShift * 2; v -= Math.floor(v); v = v < 0.5 ? v * 2 : 2 - v * 2;
-    p = ((((tr * 0.9 + palShift + 0.5) * PAL_N) | 0) & (PAL_N - 1)) * 3;
-    lum = 0.2 + 0.2 * v;
-    _c = (NR - 14 + v * 9) | 0;
-    _r = 22 + PAL[p] * lum; _g = 20 + PAL[p + 1] * lum; _b = 40 + PAL[p + 2] * lum;
+    // a lake (inside the set): rings woven from how close the orbit came to zero
+    tr = -Math.log2(tr + 1e-30) * 0.5;
+    v = tr * 0.9 + palShift * 4; v -= Math.floor(v); v = v < 0.5 ? v * 2 : 2 - v * 2;
+    p = ((((tr * 0.045 + palShift + 0.45) * PAL_N) | 0) & (PAL_N - 1)) * 3;
+    lum = 0.34 + 0.42 * v;
+    _c = (NR - 20 + v * 15) | 0;
+    _r = 14 + PAL[p] * lum; _g = 12 + PAL[p + 1] * lum; _b = 26 + PAL[p + 2] * lum;
     return;
   }
-  var x = ld[q] * w00 + ld[q + 1] * w10 + ld[q + bw] * w01 + ld[q + bw + 1] * w11 - M.cell;   // log2(distance in cells)
+  var it = T.it;
+  var e = (it[q] * w00 + it[q + 1] * w10 + it[q + bw] * w01 + it[q + bw + 1] * w11) * CB;
+  var ei = e | 0, cdf = M.cdf, rk;
+  if (ei >= CN) rk = 1; else { rk = cdf[ei]; rk += (cdf[ei + 1] - rk) * (e - ei); }      // 0 fast escape .. 1 on the set
   var gx = (T.gx[q] * w00 + T.gx[q + 1] * w10 + T.gx[q + bw] * w01 + T.gx[q + bw + 1] * w11) * M.gs;
   var gy = (T.gy[q] * w00 + T.gy[q + 1] * w10 + T.gy[q + bw] * w01 + T.gy[q + bw + 1] * w11) * M.gs;
   var len = Math.sqrt(gx * gx + gy * gy), d = (gx * M.lx + gy * M.ly) / (len + 0.04);
   var lit = 0.5 + 0.5 * d;                      // 0 shadow .. 1 facing the light
-  var near = 1 - (x - 0.3) / 3.9;               // 1 on the set .. 0 out in open water
-  near = near < 0 ? 0 : near > 1 ? 1 : near;
-  var band = x * 1.15 - palShift * 9; band -= Math.floor(band); band = band < 0.5 ? band * 2 : 2 - band * 2;
-  // heavy letters on the set and on the lit side of its ridges, punctuation out in the open
-  v = 0.02 + 0.55 * near * near + lit * (0.1 + 0.22 * near) + 0.24 * band * (1 - 0.7 * near);
+  var band = rk * 9 - palShift * 6; band -= Math.floor(band); band = band < 0.5 ? band * 2 : 2 - band * 2;
+  // heavy letters for the slow escapes and the lit side of the ridges, punctuation for the fast ones
+  var rk2 = rk * rk;
+  v = 0.01 + 0.7 * rk2 * rk + lit * (0.05 + 0.16 * rk) + 0.1 * band;
   if (v > 1) v = 1;
   _c = (v * (NR - 0.01)) | 0;
-  p = ((((x * 0.085 + palShift) * PAL_N) | 0) & (PAL_N - 1)) * 3;
-  lum = 0.58 + 0.42 * lit + 0.2 * band + 0.3 * near;
-  // the set itself burns towards white
-  var wh = near * near * near * 0.8, kq = lum * (1 - wh), wq = 255 * wh * (0.6 + 0.4 * lit);
+  p = ((((rk * 1.25 + palShift) * PAL_N) | 0) & (PAL_N - 1)) * 3;
+  lum = 0.36 + 0.26 * lit + 0.1 * band + 0.5 * rk2;
+  // the slowest escapes (the set's own filaments) burn towards white
+  var wh = rk > 0.86 ? (rk - 0.86) / 0.14 : 0; wh = wh * wh * 0.8;
+  var kq = lum * (1 - wh), wq = 255 * wh * (0.6 + 0.4 * lit);
   _r = PAL[p] * kq + wq; _g = PAL[p + 1] * kq + wq * 0.97; _b = PAL[p + 2] * kq + wq * 0.9;
   if (_r > 255) _r = 255; if (_g > 255) _g = 255; if (_b > 255) _b = 255;
 }
@@ -403,7 +425,7 @@ function input() {
     if (free && sc.A) {
       toWorld(sc, pointer.x - G.w * G.cw / 2, pointer.y - state.NAV_H - G.h * G.ch / 2, _w);
       sc.tx = sc.cx + _w[0]; sc.ty = sc.cy + _w[1];
-      sc.autoAt = S.time + 7;
+      sc.autoAt = S.time + 7; sc.steered = true;
     }
   }
   if (pointer.down && free) {
@@ -412,7 +434,7 @@ function input() {
       if (dx || dy) {
         toWorld(sc, dx, dy, _w);
         sc.cx -= _w[0]; sc.cy -= _w[1]; sc.tx = sc.cx; sc.ty = sc.cy;
-        sc.autoAt = S.time + 7;
+        sc.autoAt = S.time + 7; sc.steered = true;
       }
     }
     dragging = true; lastPX = pointer.x; lastPY = pointer.y;
@@ -446,11 +468,12 @@ function initFractaldive() {
     var c = S && S.cur;
     return c && {
       cols: G.w, rows: G.h, depth: +Math.log2(c.s0 / c.s).toFixed(2), s: c.s, cx: c.cx, cy: c.cy, speed: speed,
-      maxIter: c.A.maxIter, inside: +c.A.inside.toFixed(3), near: +c.A.near.toFixed(3), samples: c.A.bw * c.A.bh, building: !!(c.B && !c.B.done),
+      maxIter: c.A.maxIter, inside: +c.A.inside.toFixed(3), spread: +c.A.spread.toFixed(2), dive: c.dive, bored: c.bored, samples: c.A.bw * c.A.bh, building: !!(c.B && !c.B.done),
       frameMs: +stat.frame.toFixed(2), paintMs: +stat.paint.toFixed(2), buildMs: +stat.build.toFixed(2), worstMs: +stat.worst.toFixed(2),
       holds: stat.holds, dives: stat.dives, tiles: stat.tiles, fade: S.fade
     };
   };
+  window.__fractaldive.dive = function (k) { S.cur = newScene(k); S.old = null; S.next = null; S.fade = 1; buildSome(S.cur.B, Infinity); swapIn(S.cur); };
   window.__fractaldive.run = function (sec) { for (var q = Math.round(sec * 60); q > 0 && S; q--) tick(1 / 60, 1e9); };
 }
 
