@@ -352,4 +352,5 @@ export const MODES = [
   { id: "lavalamp3d", label: "lavalamp3d" },
   { id: "fractaldive", label: "fractaldive" },
   { id: "microdive", label: "microdive" },
+  { id: "cradle", label: "cradle" },
 ];

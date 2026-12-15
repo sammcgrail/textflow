@@ -298,6 +298,7 @@ export var glows = {
   lavalamp3d: { color: 'rgba(255,120,70,0.3)', blur: 12 },
   fractaldive: { color: 'rgba(170,190,255,0.3)', blur: 9 },
   microdive: { color: 'rgba(170,190,255,0.3)', blur: 9 },
+  cradle: { color: 'rgba(190,205,255,0.3)', blur: 9 },
 };
 
 var glowCanvas = null;

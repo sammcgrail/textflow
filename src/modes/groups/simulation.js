@@ -225,3 +225,4 @@ import '../silk.js';
 import '../lavalamp3d.js';
 import '../fractaldive.js';
 import '../microdive.js';
+import '../cradle.js';
