@@ -6,7 +6,9 @@
 //
 //   node scripts/record-og-video.mjs <mode> [frames=450] [step=3] [outdir=/tmp/tfrec-<mode>]
 //   env: VW/VH viewport, WARM warm-up ticks, TAPS="frame:xfrac:yfrac,..." canvas clicks during recording,
-//        DRAG="f0:f1:px" a leftward drag spread over frames f0..f1, BASE another origin (default the live site)
+//        DRAG="f0:f1:px" a leftward drag spread over frames f0..f1, BASE another origin (default the live site),
+//        PREP="<js>" run in the page after load and again after warm-up (pin a mode's adaptive render scale,
+//        e.g. window.__silkPin=1; software GL otherwise drops it to its blurry floor)
 //   then: ffmpeg -framerate 30 -i <outdir>/f%04d.png -c:v libx264 -preset slow -crf 22 \
 //           -pix_fmt yuv420p -movflags +faststart static/videos/<mode>.mp4
 //   and a poster: static/videos/<mode>.jpg; dims in static/videos/<mode>.json {"width","height"}.
@@ -33,7 +35,10 @@ await page.addInitScript(() => {
 });
 await page.goto((process.env.BASE || 'https://textflow.sebland.com/') + mode + '/', { waitUntil: 'networkidle' });
 await page.addStyleTag({ content: 'nav,header,.nav,#nav,.fps,#fps,#version{display:none!important}' });
+const prep = () => process.env.PREP ? page.evaluate(js => (0, eval)(js), process.env.PREP) : null;
+await prep();
 for (let i = 0; i < +(process.env.WARM||150); i++) { await page.evaluate(() => window.__step(1)); await page.waitForTimeout(50); }
+await prep();
 // TAPS="frame:xfrac:yfrac,...": click the canvas at those recorded frames (e.g. knight arrows)
 const taps = new Map((process.env.TAPS || '').split(',').filter(Boolean).map(t => { const [f, x, y] = t.split(':'); return [+f, [+x, +y]]; }));
 const vw = +(process.env.VW || 640), vh = +(process.env.VH || 400);
